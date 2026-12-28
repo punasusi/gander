@@ -1577,6 +1577,55 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn delegate_to_an_agent_asks_for_no_structured_response() {
+        let temp_dir = TempDir::new().unwrap();
+        let manager = Arc::new(crate::session::SessionManager::new(
+            temp_dir.path().to_path_buf(),
+        ));
+        let parent = manager
+            .create_session(
+                temp_dir.path().to_path_buf(),
+                "Parent".to_string(),
+                SessionType::User,
+                GooseMode::Auto,
+            )
+            .await
+            .unwrap();
+        manager
+            .update(&parent.id)
+            .provider_name("openai")
+            .model_config(oi_kit_providers::model::ModelConfig::new("test-model"))
+            .apply()
+            .await
+            .unwrap();
+        let client =
+            SummonClient::new(create_test_context_with_session_manager(manager.clone())).unwrap();
+        let args = serde_json::json!({
+            "instructions": "Review the change",
+            "provider": "sandbox-acp",
+            "model": "default",
+            "extensions": []
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        let result = client
+            .handle_delegate(&parent.id, temp_dir.path(), Some(args))
+            .await
+            .unwrap();
+        let child_id = result.meta.as_ref().unwrap().0["subagent_session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let child = manager.get_session(&child_id, false).await.unwrap();
+        assert_eq!(child.provider_name.as_deref(), Some("sandbox-acp"));
+        // An agent is never given `final_output`, so asking for one would fail the run.
+        assert!(child.recipe.as_ref().unwrap().response.is_none());
+    }
+
+    #[tokio::test]
     async fn delegate_persists_child_without_creating_provider() {
         let temp_dir = TempDir::new().unwrap();
         let child_dir = temp_dir.path().join("child");

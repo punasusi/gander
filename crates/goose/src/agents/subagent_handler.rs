@@ -331,10 +331,30 @@ mod tests {
 
     use futures::StreamExt;
 
-    use super::{failure_reason, spawn_run};
+    use super::{agent_answer, failure_reason, spawn_run};
     use crate::conversation::message::{Message, MessageErrorKind};
     use oi_kit_agent::subagent::{SubagentOutcome, SubagentUpdate};
     use tokio::sync::{mpsc, oneshot};
+
+    #[test]
+    fn an_agent_answer_is_the_last_thing_the_assistant_said() {
+        let turn = [
+            Message::user().with_text("fix the bug"),
+            Message::assistant().with_text("looking"),
+            Message::assistant().with_text("fixed it"),
+        ];
+        assert_eq!(agent_answer(&turn).as_deref(), Some("fixed it"));
+    }
+
+    #[test]
+    fn a_turn_that_did_not_end_on_an_answer_has_none() {
+        assert_eq!(agent_answer(&[]), None);
+        assert_eq!(
+            agent_answer(&[Message::user().with_text("fix the bug")]),
+            None
+        );
+        assert_eq!(agent_answer(&[Message::assistant().with_text("  ")]), None);
+    }
 
     #[tokio::test]
     async fn dropping_a_started_run_aborts_its_task() {

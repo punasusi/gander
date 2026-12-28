@@ -116,7 +116,9 @@ fn is_plain(path: &str) -> bool {
     !path.contains("//")
         && !path.contains('%')
         && !path.contains('\\')
-        && !path.split('/').any(|segment| segment == "." || segment == "..")
+        && !path
+            .split('/')
+            .any(|segment| segment == "." || segment == "..")
 }
 
 fn under(path: &str, prefix: &str) -> bool {
@@ -210,7 +212,8 @@ impl Router {
 
         let mut response = Response::builder().status(upstream.status());
         for (name, value) in upstream.headers() {
-            if !DROPPED.contains(&name.as_str()) {
+            // A cookie the upstream sets is a credential too, and stays out of the sandbox.
+            if !DROPPED.contains(&name.as_str()) && name != "set-cookie" {
                 response = response.header(name, value);
             }
         }
@@ -251,9 +254,48 @@ async fn handle(
         Ok((_, response)) => response,
         Err(refusal) => Response::builder()
             .status(refusal.status())
-            .body(Body::from(format!("goose-sandbox-router: {}\n", refusal.reason())))
+            .body(Body::from(format!(
+                "goose-sandbox-router: {}\n",
+                refusal.reason()
+            )))
             .expect("static response"),
     }
+}
+
+impl Config {
+    fn check(&self) -> Result<(), String> {
+        for route in &self.routes {
+            if !route.prefix.starts_with('/') || route.prefix.trim_end_matches('/').is_empty() {
+                return Err(format!(
+                    "route '{}': prefix must be a path such as /name",
+                    route.name
+                ));
+            }
+            for inject in &route.inject {
+                if inject.file.is_none() && inject.env.is_none() {
+                    return Err(format!("route '{}': inject needs file or env", route.name));
+                }
+                if HeaderName::try_from(inject.header.as_str()).is_err() {
+                    return Err(format!(
+                        "route '{}': '{}' is not a header name",
+                        route.name, inject.header
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn app(config: Config) -> Result<axum::Router, Box<dyn std::error::Error>> {
+    config.check()?;
+    // Redirects are not followed: a credential must never travel to a host the route
+    // does not name.
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let router = Arc::new(Router { config, client });
+    Ok(axum::Router::new().fallback(handle).with_state(router))
 }
 
 #[tokio::main]
@@ -262,32 +304,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .nth(1)
         .ok_or("usage: goose-sandbox-router <config.toml>")?;
     let config: Config = toml::from_str(&std::fs::read_to_string(&path)?)?;
-    for route in &config.routes {
-        if !route.prefix.starts_with('/') || route.prefix.trim_end_matches('/').is_empty() {
-            return Err(format!("route '{}': prefix must be a path such as /name", route.name).into());
-        }
-        for inject in &route.inject {
-            if inject.file.is_none() && inject.env.is_none() {
-                return Err(format!("route '{}': inject needs file or env", route.name).into());
-            }
-        }
-    }
     let listen = config.listen;
-    // Redirects are not followed: a credential must never travel to a host the route
-    // does not name.
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
-    let router = Arc::new(Router { config, client });
-    let app = axum::Router::new().fallback(handle).with_state(router);
+    let app = app(config)?;
     let listener = tokio::net::TcpListener::bind(listen).await?;
     eprintln!("goose-sandbox-router listening on {listen}");
-    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
-        .with_graceful_shutdown(async {
-            let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .expect("signal handler");
-            tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
-        })
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("signal handler");
+        tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
+    })
+    .await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

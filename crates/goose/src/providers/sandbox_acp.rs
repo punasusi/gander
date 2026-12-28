@@ -94,3 +94,58 @@ pub(crate) async fn changes_note(config: &AgentConfig) -> Option<String> {
          They are in the patch {patch}; to keep them, run `git apply {patch}` in {source_dir}."
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(command: &str, args: &[&str]) -> AgentConfig {
+        AgentConfig {
+            command: PathBuf::from(command),
+            args: args.iter().map(|arg| arg.to_string()).collect(),
+            env_remove: vec![],
+            work_dir: PathBuf::from(SANDBOX_WORK_DIR),
+            mcp_servers: vec![],
+            session_config_options: vec![],
+            model_config_option_id: None,
+            mode_mapping: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn every_run_gets_its_own_directory() {
+        assert_ne!(new_run_dir(), new_run_dir());
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_is_not_sandboxed_has_no_changes_note() {
+        let other = config("/usr/bin/claude-agent-acp", &["/work", "/state/run"]);
+        assert_eq!(changes_note(&other).await, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_note_names_the_patch_the_launcher_reports() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let launcher = dir.path().join(SANDBOX_ACP_BINARY);
+        // Stands in for the launcher: `--collect <run-dir>` prints the patch, if any.
+        std::fs::write(
+            &launcher,
+            "#!/bin/sh\n[ \"$1\" = --collect ] && [ \"$2\" = /state/changed ] && echo /state/changed/changes.patch\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let launcher = launcher.to_str().unwrap();
+
+        let changed = changes_note(&config(launcher, &["/work", "/state/changed"]))
+            .await
+            .unwrap();
+        assert!(changed.contains("git apply /state/changed/changes.patch"));
+        assert!(changed.contains("in /work"));
+
+        let unchanged = changes_note(&config(launcher, &["/work", "/state/unchanged"])).await;
+        assert_eq!(unchanged, None);
+    }
+}
