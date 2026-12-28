@@ -1,0 +1,98 @@
+# The spawner. It is the only thing in the cluster that may start sandbox pods, and it
+# starts them only from its own template. The parent goose asks it over the network and
+# holds no rights itself.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: goose-spawner
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: goose-spawner
+  namespace: goose-spawner
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: sandbox-spawner
+  namespace: goose-sandbox
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: sandbox-launcher}
+subjects:
+  - {kind: ServiceAccount, name: goose-spawner, namespace: goose-spawner}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: router-address-reader-spawner
+  namespace: goose-router
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: router-address-reader}
+subjects:
+  - {kind: ServiceAccount, name: goose-spawner, namespace: goose-spawner}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: goose-spawner
+  namespace: goose-spawner
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: goose-spawner}
+  template:
+    metadata:
+      labels: {app: goose-spawner}
+    spec:
+      serviceAccountName: goose-spawner
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: spawner
+          image: goose-sandbox-spawner:latest
+          imagePullPolicy: IfNotPresent
+          ports: [{containerPort: 8090}]
+          env:
+            # The template's choices. A request cannot change any of them.
+            - {name: GOOSE_SPAWNER_IMAGE, value: "goose-sandbox-claude:latest"}
+            - {name: GOOSE_SPAWNER_CPU, value: "2"}
+            - {name: GOOSE_SPAWNER_MEMORY, value: 4Gi}
+            - {name: GOOSE_SPAWNER_WORKSPACE_SIZE, value: 2Gi}
+            - {name: HOME, value: /tmp}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: "1", memory: 512Mi}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - {name: tmp, emptyDir: {sizeLimit: 256Mi}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: goose-spawner
+  namespace: goose-spawner
+spec:
+  selector: {app: goose-spawner}
+  ports: [{port: 8090, targetPort: 8090}]
+---
+# Only the parent goose may ask.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: spawner-ingress-parent-only
+  namespace: goose-spawner
+spec:
+  podSelector:
+    matchLabels: {app: goose-spawner}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: goose-parent}
+      ports: [{protocol: TCP, port: 8090}]

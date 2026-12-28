@@ -106,6 +106,7 @@ if start_sandbox iso; then
   check "no internet" 000 "$(code https://1.1.1.1)"
   check "no DNS" none "$(in_sandbox iso 'getent hosts example.com || echo none' | tail -1)"
   check "no API server" 000 "$(code "https://$api:443/version")"
+  check "no spawner" 000 "$(code "http://$(admin -n goose-spawner get service goose-spawner -o jsonpath='{.spec.clusterIP}'):8090/")"
   check "no service account token" absent "$(in_sandbox iso 'test -e /var/run/secrets/kubernetes.io/serviceaccount && echo present || echo absent')"
   check "root filesystem is read-only" refused "$(in_sandbox iso 'touch /usr/x 2>/dev/null && echo written || echo refused')"
   check "router refuses an unlisted path" 403 "$(code "http://$router:8080/anthropic/v1/models")"
@@ -205,11 +206,39 @@ if admin -n goose-parent get deployment goose-parent >/dev/null 2>&1; then
   pcode() { in_parent "curl -sk -m 5 -o /dev/null -w '%{http_code}' $* 2>/dev/null; true" | tail -c 3; }
   check "no internet" 000 "$(pcode https://1.1.1.1)"
   check "cannot reach the router" 000 "$(pcode "http://$router:8080/anthropic/v1/models")"
-  check "may create sandbox pods" yes "$(in_parent 'kubectl auth can-i create pods -n goose-sandbox')"
-  check "may not read the router's secrets" no "$(in_parent 'kubectl auth can-i get secrets -n goose-router')"
+  check "holds no service account token" none "$(in_parent 'ls /var/run/secrets/kubernetes.io/serviceaccount/token 2>/dev/null || echo none')"
+  check "cannot reach the Kubernetes API" 000 "$(pcode https://kubernetes.default.svc/version)"
+  check "cannot write to the code volume" no "$(in_parent '(touch /code/.e2e 2>/dev/null && echo yes) || echo no')"
+
+  echo "spawner"
+  # One request to the spawner from the parent pod; prints the answer line.
+  spawn() {
+    admin -n goose-parent exec deploy/goose-parent -- bash -c '
+      exec 3<>"/dev/tcp/${GOOSE_SANDBOX_SPAWNER%:*}/${GOOSE_SANDBOX_SPAWNER##*:}"
+      printf "%s\n" "$1" >&3; IFS= read -r answer <&3; printf "%s" "$answer"' bash "$1" 2>/dev/null
+  }
+  refused() { case $(spawn "$1") in *'"ok":false'*) echo refused ;; *) echo "not refused" ;; esac; }
+  check "will not take an image from the caller" refused "$(refused '{"op":"create","workspace_bytes":0,"image":"busybox"}')"
+  check "will not take a command from the caller" refused "$(refused '{"op":"attach","id":"0198f2a4-7c1e-4b6f-9a3d-2f5e8c7b6a10","command":"sh"}')"
+  check "will not act on a name that is not a sandbox id" refused "$(refused '{"op":"delete","id":"../goose-router"}')"
+  check "knows no other operations" refused "$(refused '{"op":"exec","id":"0198f2a4-7c1e-4b6f-9a3d-2f5e8c7b6a10"}')"
+  check "will not take an oversized workspace" refused "$(refused '{"op":"create","workspace_bytes":99999999999}')"
+  made=$(spawn '{"op":"create","workspace_bytes":0}')
+  if [[ $made =~ \"id\":\"([0-9a-f-]{36})\" ]]; then
+    id=${BASH_REMATCH[1]}
+    spec() { admin -n goose-sandbox get pod "goose-sandbox-$id" -o jsonpath="$1" 2>/dev/null; }
+    check "starts a sandbox from its own template" "$(admin -n goose-spawner get deployment goose-spawner -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="GOOSE_SPAWNER_IMAGE")].value}')" "$(spec '{.spec.containers[0].image}')"
+    check "the sandbox has no service account token" false "$(spec '{.spec.automountServiceAccountToken}')"
+    check "the sandbox's root filesystem is read-only" true "$(spec '{.spec.containers[0].securityContext.readOnlyRootFilesystem}')"
+    spawn "{\"op\":\"delete\",\"id\":\"$id\"}" >/dev/null
+    check "removes it when asked" yes "$(pod_gone "$id" 40)"
+  else
+    check "starts a sandbox" "an id" "$made"
+  fi
   gateway=$(in_parent 'curl -s -m 8 -o /dev/null -w "%{http_code}" -X POST "$ANTHROPIC_HOST/v1/messages" -H content-type:application/json -d "{}"; true' | tail -c 3)
   case $gateway in 000) check "reaches its model gateway" "an answer" 000 ;; *) check "reaches its model gateway" ok ok ;; esac
   if $live; then
+    echo "delegation from the parent pod"
     in_parent 'rm -rf /workspace/e2e && mkdir -p /workspace/e2e && cd /workspace/e2e && printf "def add(a, b):\n    return a - b\n" > calc.py && git init -q' >/dev/null
     out=$(in_parent 'cd /workspace/e2e && GOOSE_MODE=auto timeout 400 goose run --no-session -t "calc.py here has a bug in add(). Delegate the fix to a subagent, then apply the patch it returns here." 2>&1')
     check "parent pod's subagent completed" 1 "$(printf '%s' "$out" | grep -c 'Subagent .* completed$')"

@@ -1,5 +1,5 @@
-# A parent goose in the cluster. It runs as `goose-launcher`, so it may start, attach to
-# and delete sandbox pods in `goose-sandbox`, and nothing else. Use it with:
+# A parent goose in the cluster. It runs model-directed commands, so it holds no rights in
+# the cluster at all: it asks the spawner (spawner.yaml) for sandboxes. Use it with:
 #   kubectl -n goose-parent exec -it deploy/goose-parent -- goose
 #
 # The code is on the persistent volume claim `goose-code`, mounted read-only at /code.
@@ -21,7 +21,7 @@ spec:
     metadata:
       labels: {app: goose-parent}
     spec:
-      serviceAccountName: goose-launcher
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000

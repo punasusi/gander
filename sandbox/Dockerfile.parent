@@ -1,4 +1,6 @@
-# Image for a parent goose that runs in the cluster and starts sandboxed subagents as pods.
+# Image for a parent goose that runs in the cluster and has a spawner start sandboxed
+# subagents as pods. kubectl is included for the direct `k8s` backend, which needs rights
+# the parent deployment does not give it.
 # The base must have a glibc at least as new as the machine that built the goose binary.
 ARG BASE=ubuntu:25.10
 FROM ${BASE}
@@ -9,12 +11,13 @@ RUN apt-get update \
  && curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl" \
  && echo "$(curl -fsSL "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl.sha256")  /usr/local/bin/kubectl" | sha256sum -c - \
  && chmod +x /usr/local/bin/kubectl
-COPY goose goose-sandbox-acp goose-sandbox-acp-k8s goose-workspace /usr/local/bin/
+COPY goose goose-sandbox-acp goose-sandbox-acp-k8s goose-sandbox-acp-spawner goose-workspace /usr/local/bin/
 ENV GOOSE_DISABLE_KEYRING=1 \
     GOOSE_TELEMETRY_OFF=1 \
     GOOSE_SUBAGENT_PROVIDER=sandbox-acp \
     GOOSE_SUBAGENT_MODEL=default \
-    GOOSE_SANDBOX_BACKEND=k8s \
+    GOOSE_SANDBOX_BACKEND=spawner \
+    GOOSE_SANDBOX_SPAWNER=goose-spawner.goose-spawner.svc.cluster.local:8090 \
     GOOSE_SANDBOX_KUBECONFIG=in-cluster
 WORKDIR /workspace
 CMD ["sleep", "infinity"]

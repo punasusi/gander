@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# Spawner backend of goose-sandbox-acp: the agent runs in a pod that a spawner service
+# starts, so whoever runs this needs no rights in the cluster. It can only ask for a
+# sandbox from the spawner's fixed template, put a workspace in, talk to the agent, take
+# the workspace out and have the sandbox removed.
+# Selected with GOOSE_SANDBOX_BACKEND=spawner; takes the same arguments as goose-sandbox-acp.
+#
+#   GOOSE_SANDBOX_SPAWNER    host:port of the spawner
+#   GOOSE_SANDBOX_STATE_DIR  where patches are kept
+set -euo pipefail
+
+spawner=${GOOSE_SANDBOX_SPAWNER:?set GOOSE_SANDBOX_SPAWNER to the spawner host:port}
+
+# Opens a connection on descriptor 3 and sends one request. The answer line is in $answer.
+ask() {
+  exec 3<>"/dev/tcp/${spawner%:*}/${spawner##*:}"
+  printf '%s\n' "$1" >&3
+  if [ -n "${2:-}" ]; then cat "$2" >&3; fi
+  IFS= read -r answer <&3 || answer=
+  [[ $answer == *'"ok":true'* ]]
+}
+hang_up() { exec 3<&- 3>&- 2>/dev/null || true; }
+
+# Replaces the run's local copy of the workspace with what is in the sandbox now. Keeps
+# the last copy when the sandbox cannot be reached.
+fetch_workspace() {
+  local run_dir=$1 id incoming="$1/workspace.incoming"
+  id=$(cat "$run_dir/sandbox-id" 2>/dev/null) || return 0
+  rm -rf "$incoming" && mkdir -p "$incoming"
+  if ask "{\"op\":\"get\",\"id\":\"$id\"}" 2>/dev/null \
+    && tar -C "$incoming" --no-same-owner -xf - <&3 2>/dev/null; then
+    rm -rf "$run_dir/workspace" && mv "$incoming" "$run_dir/workspace"
+  else
+    rm -rf "$incoming"
+  fi
+  hang_up
+}
+
+write_patch() {
+  local run_dir=$1 work="$1/workspace" git_dir="$1/baseline.git"
+  if [ -d "$work" ]; then
+    git --git-dir="$git_dir" --work-tree="$work" add -A >/dev/null 2>&1 || true
+    git --git-dir="$git_dir" --work-tree="$work" diff --cached --binary HEAD \
+      >"$run_dir/changes.patch.tmp" 2>/dev/null || true
+    mv -f "$run_dir/changes.patch.tmp" "$run_dir/changes.patch"
+  fi
+  if [ -s "$run_dir/changes.patch" ]; then echo "$run_dir/changes.patch"; fi
+}
+
+if [ "${1:-}" = --collect ]; then
+  run_dir=${2:?usage: goose-sandbox-acp --collect <run-dir>}
+  [ -d "$run_dir" ] || exit 0
+  exec 8>"$run_dir.lock"; flock 8
+  fetch_workspace "$run_dir"
+  write_patch "$run_dir"
+  exit 0
+fi
+
+if [ "${1:-}" = --finalize ]; then
+  run_dir=$2 src=$3
+  cat >/dev/null || true # returns when the launcher and everything it started are gone
+  exec 8>"$run_dir.lock"; flock 8
+  fetch_workspace "$run_dir"
+  if id=$(cat "$run_dir/sandbox-id" 2>/dev/null); then
+    ask "{\"op\":\"delete\",\"id\":\"$id\"}" 2>/dev/null || true
+    hang_up
+  fi
+  if [ -n "$(write_patch "$run_dir")" ]; then
+    printf '%s\n' "$src" >"$run_dir/source-dir"
+    rm -rf "$run_dir/workspace" "$run_dir/baseline.git" "$run_dir/sandbox-id"
+    ln -sfn "$run_dir" "$(dirname "$run_dir")/latest"
+  else
+    rm -rf "$run_dir"
+  fi
+  rm -f "$run_dir.lock"
+  exit 0
+fi
+
+src=${1:?usage: goose-sandbox-acp <host-working-dir> [run-dir]}
+src=$(cd "$src" && pwd)
+self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
+state=${GOOSE_SANDBOX_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/goose/sandbox}
+run_dir=${2:-$state/$(date +%Y%m%dt%H%M%S)-$$}
+mkdir -p "$run_dir"
+chmod 700 "$run_dir"
+
+# From here on the finalizer owns cleanup, whatever happens to this process.
+exec 9> >(setsid "$self" --finalize "$run_dir" "$src" >/dev/null 2>&1)
+
+# The baseline is taken straight from the source directory; a .git it has is left alone.
+git init -q --bare "$run_dir/baseline.git"
+git --git-dir="$run_dir/baseline.git" --work-tree="$src" add -A >/dev/null 2>&1
+git --git-dir="$run_dir/baseline.git" --work-tree="$src" \
+  -c user.name=goose-sandbox -c user.email=sandbox@localhost \
+  commit -q --allow-empty -m baseline
+
+# Only what is inside the directory is sent; the sandbox's volume has its own.
+(cd "$src" && find . -mindepth 1 -maxdepth 1 -print0 | tar --null -T - -cf "$run_dir/workspace.tar")
+size=$(stat -c %s "$run_dir/workspace.tar")
+if ! ask "{\"op\":\"create\",\"workspace_bytes\":$size}" "$run_dir/workspace.tar"; then
+  echo "goose-sandbox: the spawner refused: $answer" >&2
+  exit 1
+fi
+hang_up
+rm -f "$run_dir/workspace.tar"
+[[ $answer =~ \"id\":\"([0-9a-f-]{36})\" ]] || { echo "goose-sandbox: no sandbox id" >&2; exit 1; }
+id=${BASH_REMATCH[1]}
+printf '%s\n' "$id" >"$run_dir/sandbox-id"
+
+if ! ask "{\"op\":\"attach\",\"id\":\"$id\"}"; then
+  echo "goose-sandbox: the spawner refused: $answer" >&2
+  exit 1
+fi
+# Two copies carry the agent's output and input. They are not this process's to wait on
+# alone: goose stops this process with SIGKILL, and the connection must still close when
+# its input ends, or the spawner would stay attached.
+# A background command's input is /dev/null unless it is given one by name.
+exec 4<&0
+cat <&3 &
+output=$!
+(cat <&4 >&3; kill "$output" 2>/dev/null) &
+exec 4<&-
+hang_up
+wait "$output" 2>/dev/null || true

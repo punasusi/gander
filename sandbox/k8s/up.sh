@@ -20,12 +20,18 @@ build=$(mktemp -d); trap 'rm -rf "$build"' EXIT
 cp "$here/../router/target/release/goose-sandbox-router" "$here/../router/Dockerfile" "$build/"
 docker build -q -t goose-sandbox-router:latest "$build" >/dev/null
 
+(cd "$here/../spawner" && cargo build --release --quiet)
+cp "$here/../spawner/target/release/goose-sandbox-spawner" "$build/"
+docker build -q -t goose-sandbox-spawner:latest -f "$here/../Dockerfile.spawner" "$build" >/dev/null
+
 if [ -n "${GOOSE_SANDBOX_K3D_CLUSTER:-}" ]; then
-  k3d image import -c "$GOOSE_SANDBOX_K3D_CLUSTER" goose-sandbox-router:latest \
+  k3d image import -c "$GOOSE_SANDBOX_K3D_CLUSTER" goose-sandbox-router:latest goose-sandbox-spawner:latest \
     ${GOOSE_SANDBOX_IMAGE:-goose-sandbox-claude:latest} >/dev/null
 fi
 
 k apply -f "$here/router.yaml" >/dev/null
+k apply -f "$here/spawner.yaml" >/dev/null
+k -n goose-spawner rollout restart deployment/goose-spawner >/dev/null
 k -n goose-router create configmap goose-router-config --from-file=router.toml="$config/router.toml" \
   --dry-run=client -o yaml | k apply -f - >/dev/null
 k -n goose-router create secret generic goose-router-secrets --from-file="$config/secrets" \

@@ -1,0 +1,14 @@
+# The spawner: starts sandbox pods from its fixed template for a parent that holds no
+# cluster rights. It drives the cluster with kubectl under its own service account.
+ARG BASE=ubuntu:25.10
+FROM ${BASE}
+ARG KUBECTL_VERSION=v1.35.0
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl \
+ && rm -rf /var/lib/apt/lists/* \
+ && curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl" \
+ && echo "$(curl -fsSL "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl.sha256")  /usr/local/bin/kubectl" | sha256sum -c - \
+ && chmod +x /usr/local/bin/kubectl
+COPY goose-sandbox-spawner /usr/local/bin/goose-sandbox-spawner
+EXPOSE 8090
+ENTRYPOINT ["goose-sandbox-spawner"]

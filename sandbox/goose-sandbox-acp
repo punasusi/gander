@@ -21,10 +21,12 @@
 #                            (default: ${XDG_STATE_HOME:-~/.local/state}/goose/sandbox)
 set -euo pipefail
 
-# GOOSE_SANDBOX_BACKEND=k8s runs the agent in a Kubernetes pod instead (see that script).
-if [ "${GOOSE_SANDBOX_BACKEND:-docker}" = k8s ]; then
-  exec "$(cd "$(dirname "$0")" && pwd)/goose-sandbox-acp-k8s" "$@"
-fi
+# GOOSE_SANDBOX_BACKEND=k8s runs the agent in a Kubernetes pod instead, and
+# GOOSE_SANDBOX_BACKEND=spawner asks a spawner service for that pod (see those scripts).
+case ${GOOSE_SANDBOX_BACKEND:-docker} in
+  k8s) exec "$(cd "$(dirname "$0")" && pwd)/goose-sandbox-acp-k8s" "$@" ;;
+  spawner) exec "$(cd "$(dirname "$0")" && pwd)/goose-sandbox-acp-spawner" "$@" ;;
+esac
 
 # Writes what changed in a run's workspace to changes.patch and prints the patch's path,
 # or nothing when there are no changes. Safe to call while the sandbox is still running.

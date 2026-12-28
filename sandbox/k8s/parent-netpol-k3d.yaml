@@ -1,9 +1,9 @@
 # Network lockdown for the parent goose on local k3d. The parent runs model-directed
-# commands and can start sandboxes, so it gets only what it needs: DNS, the Kubernetes
-# API (to start and attach to sandboxes) and the model gateway on the host.
+# commands, so it gets only what it needs: DNS, the spawner and the model gateway on the
+# host. It cannot reach the Kubernetes API.
 #
-# The addresses are k3d's: its nodes and the host gateway share one Docker network.
-# Another cluster needs its own API server and gateway addresses here.
+# The gateway address is k3d's: the host is the gateway of the Docker network its nodes
+# are on. Another cluster needs its own gateway address here.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -23,7 +23,11 @@ spec:
         - {protocol: UDP, port: 53}
         - {protocol: TCP, port: 53}
     - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: goose-spawner}
+          podSelector:
+            matchLabels: {app: goose-spawner}
+      ports: [{protocol: TCP, port: 8090}]
+    - to:
         - ipBlock: {cidr: K3D_NETWORK_CIDR}
-      ports:
-        - {protocol: TCP, port: 6443} # Kubernetes API on the k3d node
-        - {protocol: TCP, port: 8787} # model gateway on the host
+      ports: [{protocol: TCP, port: 8787}] # model gateway on the host
