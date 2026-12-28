@@ -11,6 +11,10 @@
 //!   The router ends the sandbox's TLS itself with a certificate from its own authority,
 //!   which sandboxes fetch from `/ca.pem`, so these requests meet the same rules.
 //!
+//! The parent goose is a second kind of caller. It has listeners of its own, and a route
+//! is for sandboxes unless it says it is for the parent, so what the parent may do, such
+//! as push a branch, is never open to a sandbox, and the other way round.
+//!
 //! A sandbox is known by the address it calls from, which is its pod's. A route may limit
 //! how many requests one sandbox, and all of them together, may send through it.
 
@@ -36,14 +40,34 @@ struct Config {
     /// `goose-sandbox-router --new-authority-key`. Without it the authority lasts only
     /// until the router stops.
     authority_key: Option<String>,
+    /// Listeners for the parent goose. Only routes marked `for = "parent"` answer there.
+    parent: Option<Listeners>,
     #[serde(default, rename = "route")]
     routes: Vec<Route>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Listeners {
+    listen: Option<SocketAddr>,
+    proxy_listen: Option<SocketAddr>,
+}
+
+/// Who a route is for, which is decided by the listener a request arrived at.
+#[derive(Deserialize, Default, Clone, Copy, PartialEq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum Audience {
+    #[default]
+    Sandbox,
+    Parent,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Route {
     name: String,
+    #[serde(default, rename = "for")]
+    audience: Audience,
     /// Requests under this path go to `upstream`, with the prefix removed.
     prefix: Option<String>,
     /// Requests the sandbox makes to this host through the proxy belong to this route.
@@ -161,6 +185,9 @@ struct Inject {
     /// Read on every request, so a rotated secret is picked up without a restart.
     file: Option<String>,
     env: Option<String>,
+    /// Sends the secret as the password of HTTP Basic authentication for this user, as
+    /// git over HTTPS wants it, and not as it is.
+    basic_user: Option<String>,
 }
 
 /// Never forwarded from the sandbox: credentials it has no business choosing, and headers
@@ -263,7 +290,16 @@ impl Inject {
         if secret.is_empty() {
             return None;
         }
-        let mut value = HeaderValue::from_str(&format!("{}{}", self.value_prefix, secret)).ok()?;
+        let value = match &self.basic_user {
+            Some(user) => {
+                use base64::Engine;
+                let pair =
+                    base64::engine::general_purpose::STANDARD.encode(format!("{user}:{secret}"));
+                format!("Basic {pair}")
+            }
+            None => format!("{}{}", self.value_prefix, secret),
+        };
+        let mut value = HeaderValue::from_str(&value).ok()?;
         value.set_sensitive(true);
         Some(value)
     }
@@ -273,6 +309,7 @@ impl Router {
     /// A request that names its route by path prefix.
     async fn by_path(
         &self,
+        audience: Audience,
         client: IpAddr,
         request: Request,
     ) -> Result<(String, Response), Refusal> {
@@ -284,6 +321,7 @@ impl Router {
             .config
             .routes
             .iter()
+            .filter(|route| route.audience == audience)
             .filter_map(|route| Some((route, route.prefix.as_deref()?)))
             .find(|(_, prefix)| under(&path, prefix))
             .ok_or(Refusal::NoRoute)?;
@@ -296,6 +334,7 @@ impl Router {
     /// host the sandbox connected to, never by a header inside the request.
     async fn by_host(
         &self,
+        audience: Audience,
         client: IpAddr,
         host: &str,
         request: Request,
@@ -304,16 +343,19 @@ impl Router {
         if !is_plain(&path) {
             return Err(Refusal::BadPath);
         }
-        let route = self.route_for_host(host).ok_or(Refusal::NoRoute)?;
+        let route = self
+            .route_for_host(audience, host)
+            .ok_or(Refusal::NoRoute)?;
         self.forward(route, client, path, request).await
     }
 
-    fn route_for_host(&self, host: &str) -> Option<&Route> {
+    fn route_for_host(&self, audience: Audience, host: &str) -> Option<&Route> {
         self.config.routes.iter().find(|route| {
-            route
-                .host
-                .as_deref()
-                .is_some_and(|name| name.eq_ignore_ascii_case(host))
+            route.audience == audience
+                && route
+                    .host
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(host))
         })
     }
 
@@ -386,12 +428,18 @@ impl Router {
 
     /// Answers one request and writes its line in the audit log: who asked for what, and
     /// what happened. Never headers or bodies.
-    async fn answer(&self, peer: SocketAddr, host: Option<&str>, request: Request) -> Response {
+    async fn answer(
+        &self,
+        audience: Audience,
+        peer: SocketAddr,
+        host: Option<&str>,
+        request: Request,
+    ) -> Response {
         let method = request.method().to_string();
         let path = request.uri().path().to_string();
         let result = match host {
-            Some(host) => self.by_host(peer.ip(), host, request).await,
-            None => self.by_path(peer.ip(), request).await,
+            Some(host) => self.by_host(audience, peer.ip(), host, request).await,
+            None => self.by_path(audience, peer.ip(), request).await,
         };
         let (route, status, refused) = match &result {
             Ok((route, response)) => (Some(route.clone()), response.status(), None),
@@ -437,7 +485,7 @@ fn refused_response(status: StatusCode, reason: &str) -> Response {
 }
 
 async fn handle(
-    State(router): State<Arc<Router>>,
+    State((router, audience)): State<(Arc<Router>, Audience)>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     request: Request,
 ) -> Response {
@@ -447,7 +495,7 @@ async fn handle(
             .body(Body::from(router.authority.pem.clone()))
             .expect("static response");
     }
-    router.answer(peer, None, request).await
+    router.answer(audience, peer, None, request).await
 }
 
 impl Config {
@@ -529,8 +577,10 @@ fn router(config: Config) -> Result<Arc<Router>, Box<dyn std::error::Error>> {
     }))
 }
 
-fn app(router: Arc<Router>) -> axum::Router {
-    axum::Router::new().fallback(handle).with_state(router)
+fn app(router: Arc<Router>, audience: Audience) -> axum::Router {
+    axum::Router::new()
+        .fallback(handle)
+        .with_state((router, audience))
 }
 
 #[tokio::main]
@@ -549,9 +599,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(proxy_listen) = proxy_listen {
         let listener = tokio::net::TcpListener::bind(proxy_listen).await?;
         eprintln!("goose-sandbox-router proxying on {proxy_listen}");
-        tokio::spawn(proxy::serve(listener, router.clone()));
+        tokio::spawn(proxy::serve(listener, router.clone(), Audience::Sandbox));
     }
-    let app = app(router);
+    let parent = router.config.parent.as_ref();
+    if let Some(proxy_listen) = parent.and_then(|parent| parent.proxy_listen) {
+        let listener = tokio::net::TcpListener::bind(proxy_listen).await?;
+        eprintln!("goose-sandbox-router proxying for the parent on {proxy_listen}");
+        tokio::spawn(proxy::serve(listener, router.clone(), Audience::Parent));
+    }
+    if let Some(listen) = parent.and_then(|parent| parent.listen) {
+        let listener = tokio::net::TcpListener::bind(listen).await?;
+        eprintln!("goose-sandbox-router listening for the parent on {listen}");
+        let app = app(router.clone(), Audience::Parent);
+        tokio::spawn(async move {
+            let service = app.into_make_service_with_connect_info::<SocketAddr>();
+            if let Err(error) = axum::serve(listener, service).await {
+                eprintln!("goose-sandbox-router: parent listener: {error}");
+            }
+        });
+    }
+    let app = app(router, Audience::Sandbox);
     let listener = tokio::net::TcpListener::bind(listen).await?;
     eprintln!("goose-sandbox-router listening on {listen}");
     axum::serve(

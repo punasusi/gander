@@ -1,0 +1,38 @@
+# Network lockdown for the parent goose. The parent runs model-directed commands, so it
+# gets only what it needs: DNS, the spawner and the router's listeners for the parent.
+# It cannot reach the Kubernetes API, the internet, or the router's listeners for
+# sandboxes. A model gateway reached through the router (see router.example.toml) needs
+# nothing more; one reached directly needs a rule of its own, as parent-netpol-k3d.yaml
+# adds on local k3d.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: parent-egress
+  namespace: goose-parent
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: goose-spawner}
+          podSelector:
+            matchLabels: {app: goose-spawner}
+      ports: [{protocol: TCP, port: 8090}]
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: goose-router}
+          podSelector:
+            matchLabels: {app: goose-router}
+      ports:
+        - {protocol: TCP, port: 8082}
+        - {protocol: TCP, port: 8083}

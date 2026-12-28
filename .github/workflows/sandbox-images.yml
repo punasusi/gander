@@ -1,0 +1,64 @@
+# Builds the images for sandboxed subagents and pushes them to this repository owner's
+# GitHub Container Registry. Deploy them with
+#   GOOSE_SANDBOX_REGISTRY=ghcr.io/<owner> GOOSE_SANDBOX_TAG=<tag> sandbox/k8s/up.sh
+name: Sandbox images
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Image tag
+        required: true
+        default: latest
+  push:
+    tags: ["sandbox-v*"]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  images:
+    name: Build and push
+    runs-on: ubuntu-latest
+    env:
+      REGISTRY: ghcr.io/${{ github.repository_owner }}
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          cache-workspaces: |
+            .
+            sandbox/router
+            sandbox/spawner
+      - name: Build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libssl-dev libdbus-1-dev libxcb1-dev
+      - name: Build
+        run: |
+          cargo build --release -p goose-cli --no-default-features --features portable-default
+          (cd sandbox/router && cargo build --release)
+          (cd sandbox/spawner && cargo build --release)
+      - name: Images
+        run: |
+          registry=$(echo "$REGISTRY" | tr '[:upper:]' '[:lower:]')
+          context=$(mktemp -d)
+          cp sandbox/router/target/release/goose-sandbox-router sandbox/router/Dockerfile "$context/"
+          docker build -t "$registry/goose-sandbox-router:$TAG" "$context"
+          cp sandbox/spawner/target/release/goose-sandbox-spawner "$context/"
+          docker build -t "$registry/goose-sandbox-spawner:$TAG" -f sandbox/Dockerfile.spawner "$context"
+          docker build -t "$registry/goose-sandbox-claude:$TAG" -f sandbox/Dockerfile.claude sandbox
+          GOOSE_SANDBOX_RUNTIME=docker GOOSE_SANDBOX_IMAGE="$registry/goose-sandbox:$TAG" \
+            GOOSE_PARENT_IMAGE="$registry/goose-parent:$TAG" sandbox/build-image.sh target/release/goose
+          echo "registry=$registry" >>"$GITHUB_ENV"
+      - name: Push
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          echo "$GITHUB_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+          for image in goose-sandbox-router goose-sandbox-spawner goose-sandbox-claude goose-sandbox goose-parent; do
+            docker push "$registry/$image:$TAG"
+          done

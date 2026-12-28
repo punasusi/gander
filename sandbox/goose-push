@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Pushes the work in a goose-workspace clone to its repository on GitHub, as a branch.
+#
+# The parent goose holds no GitHub credential. The push goes through the router, which
+# adds the credential, and only to the repositories the router's parent routes name.
+# What may be pushed where (not the default branch, say) is for the token's own
+# permissions and the repository's branch protection to decide: the router sees which
+# repository a push is for, not which branch.
+#
+# usage: goose-push [branch]     (in a goose-workspace clone; default: the current branch)
+#   GOOSE_ROUTER_URL    the router's listener for the parent, where its authority is fetched
+#   GOOSE_ROUTER_PROXY  the router's HTTPS proxy for the parent
+#   GOOSE_PUSH_URL      where to push, if not the address goose-workspace recorded
+set -euo pipefail
+
+router=${GOOSE_ROUTER_URL:?set GOOSE_ROUTER_URL to the router listener for the parent}
+proxy=${GOOSE_ROUTER_PROXY:?set GOOSE_ROUTER_PROXY to the router proxy for the parent}
+url=${GOOSE_PUSH_URL:-$(git config --get goose.pushurl || true)}
+[ -n "$url" ] || { echo "goose-push: this clone has no push address (goose.pushurl)" >&2; exit 1; }
+branch=${1:-$(git symbolic-ref --quiet --short HEAD || true)}
+[ -n "$branch" ] || { echo "goose-push: not on a branch; name one" >&2; exit 1; }
+
+authority=$(mktemp)
+trap 'rm -f "$authority"' EXIT
+curl -fsS -m 10 -o "$authority" "$router/ca.pem" \
+  || { echo "goose-push: cannot reach the router at $router" >&2; exit 1; }
+
+git -c http.proxy="$proxy" -c http.sslCAInfo="$authority" -c credential.helper= \
+  push "$url" "HEAD:refs/heads/$branch"
+echo "pushed $branch to $url"

@@ -1,33 +1,14 @@
-# Network lockdown for the parent goose on local k3d. The parent runs model-directed
-# commands, so it gets only what it needs: DNS, the spawner and the model gateway on the
-# host. It cannot reach the Kubernetes API.
-#
-# The gateway address is k3d's: the host is the gateway of the Docker network its nodes
-# are on. Another cluster needs its own gateway address here.
+# On local k3d the parent's model gateway runs on the host, which is the gateway of the
+# Docker network the k3d nodes are on. This adds that one way out to parent-netpol.yaml.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: parent-egress
+  name: parent-egress-host-gateway
   namespace: goose-parent
 spec:
   podSelector: {}
-  policyTypes: [Ingress, Egress]
-  ingress: []
+  policyTypes: [Egress]
   egress:
     - to:
-        - namespaceSelector:
-            matchLabels: {kubernetes.io/metadata.name: kube-system}
-          podSelector:
-            matchLabels: {k8s-app: kube-dns}
-      ports:
-        - {protocol: UDP, port: 53}
-        - {protocol: TCP, port: 53}
-    - to:
-        - namespaceSelector:
-            matchLabels: {kubernetes.io/metadata.name: goose-spawner}
-          podSelector:
-            matchLabels: {app: goose-spawner}
-      ports: [{protocol: TCP, port: 8090}]
-    - to:
         - ipBlock: {cidr: K3D_NETWORK_CIDR}
-      ports: [{protocol: TCP, port: 8787}] # model gateway on the host
+      ports: [{protocol: TCP, port: 8787}]

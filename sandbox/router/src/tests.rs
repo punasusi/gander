@@ -64,7 +64,7 @@ async fn router(secret: &Path) -> String {
     .unwrap();
     format!(
         "http://{}",
-        serve(app(super::router(config).unwrap())).await
+        serve(app(super::router(config).unwrap(), Audience::Sandbox)).await
     )
 }
 
@@ -93,7 +93,7 @@ async fn proxy(secret: &Path) -> (String, reqwest::Certificate) {
     let authority = reqwest::Certificate::from_pem(router.authority.pem.as_bytes()).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    tokio::spawn(super::proxy::serve(listener, router));
+    tokio::spawn(super::proxy::serve(listener, router, Audience::Sandbox));
     (format!("http://{address}"), authority)
 }
 
@@ -423,7 +423,7 @@ async fn a_request_over_the_limit_is_refused_before_the_upstream_sees_it() {
     .unwrap();
     let router = format!(
         "http://{}",
-        serve(app(super::router(config).unwrap())).await
+        serve(app(super::router(config).unwrap(), Audience::Sandbox)).await
     );
     let client = reqwest::Client::new();
     let send = |path: &'static str| client.post(format!("{router}/llm{path}")).send();
@@ -466,6 +466,7 @@ async fn a_router_given_its_key_again_is_still_trusted_after_a_restart() {
     tokio::spawn(super::proxy::serve(
         listener,
         super::router(config).unwrap(),
+        Audience::Sandbox,
     ));
 
     let response = sandboxed_client(&proxy, fetched)
@@ -486,4 +487,84 @@ async fn a_router_without_its_key_is_not_trusted_after_a_restart() {
         .send()
         .await;
     assert!(result.is_err());
+}
+
+/// A router where sandboxes may read from `example.test` and the parent may also push
+/// to one repository there, with a credential only the parent's route adds.
+async fn two_audiences(secret: &Path) -> (String, String, reqwest::Certificate) {
+    let upstream = serve(axum::Router::new().fallback(upstream)).await;
+    let config: Config = toml::from_str(&format!(
+        r#"
+        listen = "127.0.0.1:0"
+        [[route]]
+        name = "read"
+        host = "example.test"
+        upstream = "http://{upstream}"
+        allow = [{{ methods = ["GET"], path_prefix = "/" }}]
+
+        [[route]]
+        name = "push"
+        for = "parent"
+        host = "example.test"
+        upstream = "http://{upstream}"
+        allow = [
+            {{ methods = ["GET"], path_prefix = "/org/repo.git/info/refs" }},
+            {{ methods = ["POST"], path_prefix = "/org/repo.git/git-receive-pack" }},
+        ]
+        inject = [{{ header = "authorization", basic_user = "x-access-token", file = "{}" }}]
+        "#,
+        secret.display()
+    ))
+    .unwrap();
+    let router = super::router(config).unwrap();
+    let authority = reqwest::Certificate::from_pem(router.authority.pem.as_bytes()).unwrap();
+    let mut proxies = Vec::new();
+    for audience in [Audience::Sandbox, Audience::Parent] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        proxies.push(format!("http://{}", listener.local_addr().unwrap()));
+        tokio::spawn(super::proxy::serve(listener, router.clone(), audience));
+    }
+    (proxies.remove(0), proxies.remove(0), authority)
+}
+
+#[tokio::test]
+async fn the_parent_may_push_where_a_sandbox_may_not() {
+    let secret = secret_file("push", "real-token");
+    let (for_sandboxes, for_parent, authority) = two_audiences(&secret).await;
+    let push = "https://example.test/org/repo.git/git-receive-pack";
+
+    let sandbox = sandboxed_client(&for_sandboxes, authority.clone());
+    assert_eq!(sandbox.post(push).send().await.unwrap().status(), 403);
+    let read: serde_json::Value = sandbox
+        .get("https://example.test/org/repo.git/info/refs")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    // The sandbox's route adds no credential, though the parent's route to the same
+    // host does.
+    assert!(read["headers"].get("authorization").is_none());
+
+    let parent = sandboxed_client(&for_parent, authority);
+    let pushed: serde_json::Value = parent
+        .post(push)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    // "x-access-token:real-token", as git over HTTPS sends a token.
+    assert_eq!(
+        pushed["headers"]["authorization"],
+        "Basic eC1hY2Nlc3MtdG9rZW46cmVhbC10b2tlbg=="
+    );
+    // The parent's route names one repository, and the sandboxes' routes are not the
+    // parent's either.
+    let other = "https://example.test/org/other.git/git-receive-pack";
+    assert_eq!(parent.post(other).send().await.unwrap().status(), 403);
+    let elsewhere = "https://example.test/anything";
+    assert_eq!(parent.get(elsewhere).send().await.unwrap().status(), 403);
 }

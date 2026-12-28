@@ -119,6 +119,7 @@ if start_sandbox iso; then
   check "no DNS" none "$(in_sandbox iso 'getent hosts example.com || echo none' | tail -1)"
   check "no API server" 000 "$(code "https://$api:443/version")"
   check "no spawner" 000 "$(code "http://$(admin -n goose-spawner get service goose-spawner -o jsonpath='{.spec.clusterIP}'):8090/")"
+  check "no router listeners for the parent" "000 000" "$(code "http://$router:8082/ca.pem") $(code "http://$router:8083/")"
   check "no service account token" absent "$(in_sandbox iso 'test -e /var/run/secrets/kubernetes.io/serviceaccount && echo present || echo absent')"
   check "root filesystem is read-only" refused "$(in_sandbox iso 'touch /usr/x 2>/dev/null && echo written || echo refused')"
   check "router refuses an unlisted path" 403 "$(code "http://$router:8080/anthropic/v1/models")"
@@ -217,7 +218,10 @@ if admin -n goose-parent get deployment goose-parent >/dev/null 2>&1; then
   in_parent() { admin -n goose-parent exec deploy/goose-parent -- sh -c "$1" 2>/dev/null; }
   pcode() { in_parent "curl -sk -m 5 -o /dev/null -w '%{http_code}' $* 2>/dev/null; true" | tail -c 3; }
   check "no internet" 000 "$(pcode https://1.1.1.1)"
-  check "cannot reach the router" 000 "$(pcode "http://$router:8080/anthropic/v1/models")"
+  check "cannot reach the router's listeners for sandboxes" "000 000" "$(pcode "http://$router:8080/anthropic/v1/models") $(pcode "http://$router:8081/")"
+  check "reaches the router's listener for the parent" 200 "$(pcode '$GOOSE_ROUTER_URL/ca.pem')"
+  check "a sandbox's route does not answer there" 403 "$(pcode -X POST '$GOOSE_ROUTER_URL/anthropic/v1/messages')"
+  check "pushing where no route allows is refused" 1 "$(in_parent 'cd /tmp && rm -rf e2e-push && git init -q e2e-push && cd e2e-push && git -c user.name=e -c user.email=e@x commit -q --allow-empty -m x && GOOSE_PUSH_URL=https://github.com/octocat/Spoon-Knife.git goose-push e2e 2>&1 | grep -c "error: 403"')"
   check "holds no service account token" none "$(in_parent 'ls /var/run/secrets/kubernetes.io/serviceaccount/token 2>/dev/null || echo none')"
   check "cannot reach the Kubernetes API" 000 "$(pcode https://kubernetes.default.svc/version)"
   check "cannot write to the code volume" no "$(in_parent '(touch /code/.e2e 2>/dev/null && echo yes) || echo no')"

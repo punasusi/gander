@@ -23,6 +23,18 @@ git config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
 git config --add remote.origin.fetch '+refs/remotes/origin/*:refs/remotes/upstream/*'
 git fetch --quiet origin
 
+# Where goose-push sends work: the volume's own origin, as an HTTPS address without any
+# credential, since pushes go through the router and it adds one.
+pushurl=$(git -C "$source_dir" remote get-url origin 2>/dev/null || true)
+case $pushurl in
+  git@*:*) pushurl=${pushurl#git@}; pushurl="https://${pushurl%%:*}/${pushurl#*:}" ;;
+  ssh://git@*) pushurl="https://${pushurl#ssh://git@}" ;;
+  https://*@*) pushurl="https://${pushurl#https://*@}" ;;
+esac
+case $pushurl in
+  https://*) git config goose.pushurl "$pushurl" ;;
+esac
+
 if [ -z "$ref" ]; then
   default=$(git -C "$source_dir" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)
   if [ -n "$default" ] && git rev-parse --verify --quiet "upstream/${default#origin/}" >/dev/null; then

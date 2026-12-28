@@ -42,3 +42,42 @@ allow = [
 # name = "pypi-files"
 # host = "files.pythonhosted.org"
 # allow = [{ methods = ["GET"], path_prefix = "/packages" }]
+
+# ---- The parent goose ----
+# The parent has listeners of its own, and only routes marked `for = "parent"` answer
+# there. Sandboxes cannot reach these listeners, and their routes do not answer on them.
+[parent]
+listen = "0.0.0.0:8082"
+proxy_listen = "0.0.0.0:8083"
+
+# Pushing work to GitHub (goose-push). One route per repository the parent may push to;
+# replace OWNER/REPO. The secret is a token that can write to that repository, and
+# nothing in the cluster but the router holds it. The router sees which repository a
+# push is for, not which branch: keep the token's permissions narrow and protect the
+# branches that matter on GitHub.
+# [[route]]
+# name = "github-push"
+# for = "parent"
+# host = "github.com"
+# allow = [
+#     { methods = ["GET"], path_prefix = "/OWNER/REPO.git/info/refs" },
+#     { methods = ["POST"], path_prefix = "/OWNER/REPO.git/git-upload-pack" },
+#     { methods = ["POST"], path_prefix = "/OWNER/REPO.git/git-receive-pack" },
+# ]
+# inject = [{ header = "authorization", basic_user = "x-access-token", file = "/secrets/github" }]
+# limit = { all_per_day = 500 }
+
+# The parent's model, when it sits behind a gateway that wants headers goose cannot send
+# itself. The parent is then set to ANTHROPIC_HOST=http://<router>:8082/gateway with any
+# placeholder as ANTHROPIC_API_KEY, and holds none of these values.
+# [[route]]
+# name = "gateway"
+# for = "parent"
+# prefix = "/gateway"
+# upstream = "http://GATEWAY-HOST/Anthropic"
+# allow = [{ methods = ["POST"], path_prefix = "/v1/messages" }]
+# inject = [
+#     { header = "x-api-key", file = "/secrets/gateway-api-key" },
+#     { header = "ocp-apim-subscription-key", file = "/secrets/gateway-subscription-key" },
+#     { header = "user", file = "/secrets/gateway-user" },
+# ]

@@ -19,7 +19,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 
-use crate::{audit, Router};
+use crate::{audit, Audience, Router};
 
 const MAX_CONNECT_HEAD: usize = 8 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -88,7 +88,7 @@ impl Authority {
     }
 }
 
-pub async fn serve(listener: TcpListener, router: Arc<Router>) {
+pub async fn serve(listener: TcpListener, router: Arc<Router>, audience: Audience) {
     loop {
         let Ok((stream, peer)) = listener.accept().await else {
             continue;
@@ -96,7 +96,7 @@ pub async fn serve(listener: TcpListener, router: Arc<Router>) {
         let router = router.clone();
         tokio::spawn(async move {
             // A connection that fails has already been logged, or never asked for anything.
-            let _ = connection(stream, peer, router).await;
+            let _ = connection(stream, peer, router, audience).await;
         });
     }
 }
@@ -128,6 +128,7 @@ async fn connection(
     mut stream: TcpStream,
     peer: SocketAddr,
     router: Arc<Router>,
+    audience: Audience,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let head = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_head(&mut stream))
         .await
@@ -136,7 +137,7 @@ async fn connection(
     let host = head.as_deref().and_then(connect_host).map(str::to_string);
     let allowed = host
         .as_deref()
-        .filter(|host| router.route_for_host(host).is_some());
+        .filter(|host| router.route_for_host(audience, host).is_some());
     let Some(host) = allowed.map(str::to_string) else {
         let target = head
             .as_deref()
@@ -171,7 +172,9 @@ async fn connection(
             let host = host.clone();
             async move {
                 let request = request.map(Body::new);
-                Ok::<_, std::convert::Infallible>(router.answer(peer, Some(&host), request).await)
+                Ok::<_, std::convert::Infallible>(
+                    router.answer(audience, peer, Some(&host), request).await,
+                )
             }
         });
     hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())

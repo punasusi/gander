@@ -38,6 +38,9 @@ spec:
             - {name: GOOSE_MODEL, value: claude-sonnet-4-6}
             - {name: ANTHROPIC_HOST, value: "http://host.k3d.internal:8787"}
             - {name: ANTHROPIC_API_KEY, value: local-proxy}
+            # For goose-push: the router's listeners for the parent.
+            - {name: GOOSE_ROUTER_URL, value: "http://goose-router.goose-router.svc.cluster.local:8082"}
+            - {name: GOOSE_ROUTER_PROXY, value: "http://goose-router.goose-router.svc.cluster.local:8083"}
             # Whoever fetches into the volume may be another user; git would otherwise
             # refuse to work in a repository it does not own.
             - {name: GIT_CONFIG_COUNT, value: "1"}
