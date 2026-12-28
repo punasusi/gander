@@ -22,18 +22,20 @@ ask() {
 hang_up() { exec 3<&- 3>&- 2>/dev/null || true; }
 
 # Replaces the run's local copy of the workspace with what is in the sandbox now. Keeps
-# the last copy when the sandbox cannot be reached.
+# the last copy, and fails, when the sandbox cannot be reached.
 fetch_workspace() {
-  local run_dir=$1 id incoming="$1/workspace.incoming"
+  local run_dir=$1 id incoming="$1/workspace.incoming" fetched=1
   id=$(cat "$run_dir/sandbox-id" 2>/dev/null) || return 0
   rm -rf "$incoming" && mkdir -p "$incoming"
   if ask "{\"op\":\"get\",\"id\":\"$id\"}" 2>/dev/null \
     && tar -C "$incoming" --no-same-owner -xf - <&3 2>/dev/null; then
     rm -rf "$run_dir/workspace" && mv "$incoming" "$run_dir/workspace"
+    fetched=0
   else
     rm -rf "$incoming"
   fi
   hang_up
+  return $fetched
 }
 
 write_patch() {
@@ -51,7 +53,7 @@ if [ "${1:-}" = --collect ]; then
   run_dir=${2:?usage: goose-sandbox-acp --collect <run-dir>}
   [ -d "$run_dir" ] || exit 0
   exec 8>"$run_dir.lock"; flock 8
-  fetch_workspace "$run_dir"
+  fetch_workspace "$run_dir" || true
   write_patch "$run_dir"
   exit 0
 fi
@@ -60,7 +62,12 @@ if [ "${1:-}" = --finalize ]; then
   run_dir=$2 src=$3
   cat >/dev/null || true # returns when the launcher and everything it started are gone
   exec 8>"$run_dir.lock"; flock 8
-  fetch_workspace "$run_dir"
+  # The session may have ended because the spawner went away for a moment. The sandbox
+  # outlives its agent by a minute, so the work can still be had once the spawner is back.
+  for _ in 1 2 3 4 5 6 7 8; do
+    if fetch_workspace "$run_dir"; then break; fi
+    sleep 5
+  done
   if id=$(cat "$run_dir/sandbox-id" 2>/dev/null); then
     ask "{\"op\":\"delete\",\"id\":\"$id\"}" 2>/dev/null || true
     hang_up
@@ -118,7 +125,17 @@ fi
 exec 4<&0
 cat <&3 &
 output=$!
-(cat <&4 >&3; kill "$output" 2>/dev/null) &
+(
+  cat <&4 >&3 &
+  copy=$!
+  trap 'kill "$copy" 2>/dev/null' TERM
+  wait "$copy"
+  kill "$output" 2>/dev/null
+) &
+input=$!
 exec 4<&-
 hang_up
 wait "$output" 2>/dev/null || true
+# The connection is gone, with the agent or without it. Nothing is left to wait for, and
+# the finalizer starts once the input copy lets go too.
+kill "$input" 2>/dev/null || true

@@ -8,6 +8,10 @@ if [ -n "${GOOSE_SANDBOX_ROUTER_URL:-}" ] \
   export SSL_CERT_FILE="$ca" NODE_EXTRA_CA_CERTS="$ca" GIT_SSL_CAINFO="$ca"
   export CURL_CA_BUNDLE="$ca" REQUESTS_CA_BUNDLE="$ca" PIP_CERT="$ca"
 fi
+# The workspace is a volume that belongs to the pod, not to this user, and git refuses to
+# work in a directory like that unless told it is safe.
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'
+
 # Lets the pod's own process see when the agent is gone (see the Kubernetes launcher).
 echo $$ >/tmp/.goose-sandbox-agent 2>/dev/null || true
 # Unquoted on purpose: the command may carry arguments.
