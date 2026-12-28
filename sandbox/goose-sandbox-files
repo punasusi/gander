@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Lists, NUL-separated and relative to the working directory, what of it goes into a
+# sandbox: every file that is not git-ignored, the directory's own .git if it has one,
+# and the ignored paths named as exceptions.
+#
+# Ignored files stay out because they are where secrets tend to live (.env, credentials,
+# local settings), and nothing an agent is given should depend on nobody having left one
+# there. What an agent does need of them, such as installed dependencies, is named:
+#
+#   GOOSE_SANDBOX_INCLUDE  space-separated paths, relative to the working directory, to
+#                          send although git ignores them. Changes an agent makes to
+#                          them are not part of the patch.
+#
+# usage: goose-sandbox-files <baseline-git-dir> <working-dir>
+# The baseline must already hold the working directory's files (`git add -A`).
+set -euo pipefail
+
+baseline=${1:?usage: goose-sandbox-files <baseline-git-dir> <working-dir>}
+cd "${2:?usage: goose-sandbox-files <baseline-git-dir> <working-dir>}"
+
+git --git-dir="$baseline" --work-tree=. ls-files -z
+if [ -e .git ]; then printf '.git\0'; fi
+for path in ${GOOSE_SANDBOX_INCLUDE:-}; do
+  case "/$path/" in
+    */../* | //*) echo "goose-sandbox: GOOSE_SANDBOX_INCLUDE: '$path' is not inside the working directory" >&2; exit 1 ;;
+  esac
+  if [ -e "$path" ]; then printf '%s\0' "$path"; fi
+done

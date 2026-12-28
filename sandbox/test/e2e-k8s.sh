@@ -59,7 +59,11 @@ check() { # check <what> <expected> <actual>
 workspace="$scratch/workspace"
 mkdir -p "$workspace" "$GOOSE_SANDBOX_STATE_DIR"
 printf 'def add(a, b):\n    return a - b\n' >"$workspace/calc.py"
-printf 'ignored.txt\n' >"$workspace/.gitignore"
+printf 'ignored.txt\nsecret.env\ndeps/\n' >"$workspace/.gitignore"
+printf 'TOKEN=not-for-agents\n' >"$workspace/secret.env"
+mkdir -p "$workspace/deps" && printf 'library\n' >"$workspace/deps/lib.txt"
+# Of what git ignores, only this goes into a sandbox.
+export GOOSE_SANDBOX_INCLUDE="deps"
 
 # Starts a sandbox whose agent's stdin is held open, and waits until it is ready.
 start_sandbox() { # start_sandbox <run-name> [VAR=value ...]
@@ -102,6 +106,8 @@ if start_sandbox iso; then
   # curl prints 000 when it could not connect; its failing exit status is not the answer.
   code() { in_sandbox iso "curl -sk -m 5 -o /dev/null -w '%{http_code}' $* 2>/dev/null; true" | tail -c 3; }
   check "workspace was copied in" "def add(a, b):" "$(in_sandbox iso 'head -1 /workspace/calc.py')"
+  check "git-ignored files stay behind" absent "$(in_sandbox iso 'test -e /workspace/secret.env && echo present || echo absent')"
+  check "but for those named as exceptions" library "$(in_sandbox iso 'cat /workspace/deps/lib.txt')"
   check "runs as an ordinary user" 1000 "$(in_sandbox iso 'id -u')"
   check "no internet" 000 "$(code https://1.1.1.1)"
   check "no DNS" none "$(in_sandbox iso 'getent hosts example.com || echo none' | tail -1)"

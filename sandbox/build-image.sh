@@ -15,5 +15,6 @@ cp "$here/Dockerfile" "$here/goose-sandbox-entry" "$context/"
 "$runtime" build -t "$image" "$context"
 
 cp "$here/goose-sandbox-acp" "$here/goose-sandbox-acp-k8s" "$here/goose-sandbox-acp-spawner" \
+  "$here/goose-sandbox-files" \
   "$here/goose-workspace" "$context/"
 "$runtime" build -t "${GOOSE_PARENT_IMAGE:-goose-parent:latest}" -f "$here/Dockerfile.parent" "$context"
