@@ -36,7 +36,7 @@ spec:
         - name: router
           image: goose-sandbox-router:latest
           imagePullPolicy: IfNotPresent
-          ports: [{containerPort: 8080}]
+          ports: [{containerPort: 8080}, {containerPort: 8081}]
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -57,7 +57,9 @@ metadata:
   namespace: goose-router
 spec:
   selector: {app: goose-router}
-  ports: [{port: 8080, targetPort: 8080}]
+  ports:
+    - {name: routes, port: 8080, targetPort: 8080}
+    - {name: proxy, port: 8081, targetPort: 8081}
 ---
 # Sandboxes may talk to the router and to nothing else: no DNS, no API server, no
 # other pods. They are given the router's address, not its name.
@@ -76,7 +78,9 @@ spec:
             matchLabels: {kubernetes.io/metadata.name: goose-router}
           podSelector:
             matchLabels: {app: goose-router}
-      ports: [{protocol: TCP, port: 8080}]
+      ports:
+        - {protocol: TCP, port: 8080}
+        - {protocol: TCP, port: 8081}
 ---
 # Only sandboxes may reach the router.
 apiVersion: networking.k8s.io/v1
@@ -92,7 +96,9 @@ spec:
     - from:
         - namespaceSelector:
             matchLabels: {kubernetes.io/metadata.name: goose-sandbox}
-      ports: [{protocol: TCP, port: 8080}]
+      ports:
+        - {protocol: TCP, port: 8080}
+        - {protocol: TCP, port: 8081}
 ---
 # Caps what all sandboxes together may take from the cluster. Every sandbox pod must
 # state its limits to be admitted, which the launcher does.

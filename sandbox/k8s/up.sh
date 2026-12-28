@@ -36,6 +36,8 @@ if [ -n "${GOOSE_SANDBOX_K3D_CLUSTER:-}" ] && docker image inspect goose-parent:
   k apply -f "$here/parent.yaml" >/dev/null
   cidr=$(docker network inspect "k3d-$GOOSE_SANDBOX_K3D_CLUSTER" --format '{{(index .IPAM.Config 0).Subnet}}')
   sed "s|K3D_NETWORK_CIDR|$cidr|" "$here/parent-netpol-k3d.yaml" | k apply -f - >/dev/null
+  k -n goose-parent rollout restart deployment/goose-parent >/dev/null
+  k -n goose-parent rollout status deployment/goose-parent --timeout=120s >/dev/null
 fi
 
 k -n goose-router rollout restart deployment/goose-router >/dev/null

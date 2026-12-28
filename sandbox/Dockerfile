@@ -5,9 +5,9 @@ FROM ${BASE}
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates git curl ripgrep patch \
  && rm -rf /var/lib/apt/lists/*
-COPY goose /usr/local/bin/goose
+COPY goose goose-sandbox-entry /usr/local/bin/
 ENV GOOSE_DISABLE_KEYRING=1 \
     GOOSE_TELEMETRY_OFF=1
 WORKDIR /workspace
 ENV GOOSE_SANDBOX_AGENT_CMD="goose acp --with-builtin developer"
-CMD ["goose", "acp", "--with-builtin", "developer"]
+CMD ["goose-sandbox-entry"]

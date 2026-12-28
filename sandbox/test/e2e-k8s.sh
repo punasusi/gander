@@ -3,8 +3,9 @@
 #
 # usage: sandbox/test/e2e-k8s.sh [--slow] [--live]
 #   --slow  also wait for an over-full workspace to be evicted (about two minutes)
-#   --live  also run a real delegated subagent; this spends the router's real credential
-#           and needs a goose binary built from this tree (GOOSE_BIN, default target/debug/goose)
+#   --live  also fetch from the internet through the proxy and run real delegated
+#           subagents; this spends the router's real credential and needs a goose binary
+#           built from this tree (GOOSE_BIN, default target/debug/goose)
 #
 # The cluster is always named explicitly; the default kubectl context is never used.
 #   GOOSE_SANDBOX_CONFIG_DIR    default ~/.config/goose-sandbox (kubeconfig, launcher.kubeconfig)
@@ -110,6 +111,16 @@ if start_sandbox iso; then
   check "router refuses an unlisted path" 403 "$(code "http://$router:8080/anthropic/v1/models")"
   allowed=$(code "-X POST http://$router:8080/anthropic/v1/messages -H content-type:application/json -H anthropic-version:2023-06-01 -d {}")
   case $allowed in 000|403|502) check "router forwards a listed path" "an upstream answer" "$allowed" ;; *) check "router forwards a listed path" ok ok ;; esac
+
+  if $live; then
+    echo "fetching through the proxy (needs the example config's github route)"
+    fetch() { in_sandbox iso ". /dev/null; ca=\$HOME/router-ca.pem; export GIT_SSL_CAINFO=\$ca CURL_CA_BUNDLE=\$ca; $1"; }
+    fcode() { fetch "curl -s -m 10 -o /dev/null -w '%{http_code}' $* 2>/dev/null; true" | tail -c 3; }
+    check "clone from an allowed host" README "$(fetch 'cd /tmp && git clone -q --depth 1 https://github.com/octocat/Hello-World.git hw >/dev/null 2>&1; ls hw' | tail -1)"
+    check "push to it is refused" 403 "$(fcode -X POST https://github.com/octocat/Hello-World.git/git-receive-pack)"
+    check "an unlisted host is refused" 000 "$(fcode https://example.com)"
+    check "going around the proxy fails" 000 "$(fcode --noproxy "'*'" https://github.com/)"
+  fi
 
   echo "patch"
   in_sandbox iso 'printf "def add(a, b):\n    return a + b\n" > /workspace/calc.py; echo note > /workspace/NOTES.md; echo junk > /workspace/ignored.txt' >/dev/null

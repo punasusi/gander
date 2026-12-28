@@ -98,6 +98,7 @@ exec 9> >(setsid "$self" --finalize "$run_dir" "$name" "$src" "$runtime" >/dev/n
 echo "goose-sandbox: changes will be written to $run_dir/changes.patch" >&2
 
 env_args=()
+if [ -n "${GOOSE_SANDBOX_AGENT_CMD:-}" ]; then env_args+=(--env GOOSE_SANDBOX_AGENT_CMD); fi
 for var in ${GOOSE_SANDBOX_PASS_ENV:-}; do
   if [ -n "${!var+x}" ]; then env_args+=(--env "$var"); fi
 done
@@ -117,4 +118,4 @@ exec "$runtime" run --rm -i --name "$name" \
   --env HOME=/home/goose --tmpfs /home/goose:rw,exec,mode=1777,size=1g \
   --volume "$work:/workspace" --workdir /workspace \
   "${env_args[@]}" \
-  "$image" ${GOOSE_SANDBOX_AGENT_CMD:-}
+  "$image"

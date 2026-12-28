@@ -98,7 +98,9 @@ git --git-dir="$run_dir/baseline.git" --work-tree="$src" \
   -c user.name=goose-sandbox -c user.email=sandbox@localhost \
   commit -q --allow-empty -m baseline
 
-# Sandboxes have no DNS, so they get the router by address.
+# Sandboxes have no DNS, so they get the router by address. NO_PROXY must name that
+# address: Claude Code sends even its plain-HTTP calls to the router through HTTPS_PROXY
+# otherwise.
 router_ip=$(kube --namespace goose-router get service goose-router -o jsonpath='{.spec.clusterIP}')
 router="http://$router_ip:8080"
 
@@ -128,6 +130,10 @@ spec:
       env:
         - {name: HOME, value: /home/goose}
         - {name: GOOSE_SANDBOX_ROUTER_URL, value: "$router"}
+        - {name: HTTPS_PROXY, value: "http://$router_ip:8081"}
+        - {name: https_proxy, value: "http://$router_ip:8081"}
+        - {name: NO_PROXY, value: "$router_ip,localhost,127.0.0.1"}
+        - {name: no_proxy, value: "$router_ip,localhost,127.0.0.1"}
         - {name: ANTHROPIC_BASE_URL, value: "$router/anthropic"}
         - {name: ANTHROPIC_HOST, value: "$router/anthropic"}
       securityContext:
@@ -158,4 +164,4 @@ k wait --for=condition=Ready "pod/$name" --timeout=180s >/dev/null
 target=()
 if [ "$kubeconfig" != in-cluster ]; then target=(--kubeconfig "$kubeconfig" --context "$context"); fi
 exec kubectl "${target[@]}" --namespace "$namespace" \
-  exec -i "$name" -- sh -c 'exec $GOOSE_SANDBOX_AGENT_CMD'
+  exec -i "$name" -- goose-sandbox-entry

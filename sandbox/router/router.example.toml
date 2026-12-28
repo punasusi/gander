@@ -1,6 +1,9 @@
 # Copy to ~/.config/goose-sandbox/router.toml. Secrets go in ~/.config/goose-sandbox/secrets/
 # (one file per secret), which the router sees as /secrets.
 listen = "0.0.0.0:8080"
+# The HTTPS proxy, for routes that name a `host`. Sandboxes use it as HTTPS_PROXY and
+# trust the router's own authority, which they fetch from /ca.pem.
+proxy_listen = "0.0.0.0:8081"
 
 # Sandbox setting: ANTHROPIC_BASE_URL=http://goose-router:8080/anthropic (Claude Code)
 #              or  ANTHROPIC_HOST=http://goose-router:8080/anthropic     (goose)
@@ -11,3 +14,24 @@ upstream = "https://api.anthropic.com"
 allow = [{ methods = ["POST"], path_prefix = "/v1/messages" }]
 # For an API key instead: { header = "x-api-key", file = "/secrets/anthropic" }
 inject = [{ header = "authorization", value_prefix = "Bearer ", file = "/secrets/anthropic" }]
+
+# Reading from GitHub over HTTPS, enough for `git clone` and `git fetch` of public
+# repositories. Pushing (git-receive-pack) is not allowed, and no credential is added.
+[[route]]
+name = "github"
+host = "github.com"
+allow = [
+    { methods = ["GET"], path_prefix = "/" },
+    { methods = ["POST"], path_prefix = "/", path_suffix = "/git-upload-pack" },
+]
+
+# Installing Python packages. Read-only, no credential.
+# [[route]]
+# name = "pypi"
+# host = "pypi.org"
+# allow = [{ methods = ["GET"], path_prefix = "/simple" }]
+#
+# [[route]]
+# name = "pypi-files"
+# host = "files.pythonhosted.org"
+# allow = [{ methods = ["GET"], path_prefix = "/packages" }]

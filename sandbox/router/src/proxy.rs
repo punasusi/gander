@@ -1,0 +1,196 @@
+//! The HTTPS proxy side of the router.
+//!
+//! A sandbox asks to `CONNECT host:443`. If a route names that host, the router answers
+//! as that host itself, with a certificate from its own authority, and puts every request
+//! inside through the route's rules. A sandbox therefore cannot use an allowed host as a
+//! blind tunnel, or reach a different site that shares its address.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::StatusCode;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsAcceptor;
+
+use crate::{audit, Router};
+
+const MAX_CONNECT_HEAD: usize = 8 * 1024;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The router's own certificate authority. It is made anew each time the router starts
+/// and its key never leaves the process; sandboxes fetch the certificate from `/ca.pem`.
+pub struct Authority {
+    pub pem: String,
+    certificate: rcgen::Certificate,
+    key: KeyPair,
+    /// One TLS identity per host, made the first time the host is asked for.
+    hosts: Mutex<HashMap<String, Arc<rustls::ServerConfig>>>,
+}
+
+impl Authority {
+    pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        let key = KeyPair::generate()?;
+        let mut params = CertificateParams::default();
+        params
+            .distinguished_name
+            .push(DnType::CommonName, "goose sandbox router");
+        params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let certificate = params.self_signed(&key)?;
+        Ok(Self {
+            pem: certificate.pem(),
+            certificate,
+            key,
+            hosts: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn tls_for(&self, host: &str) -> Result<Arc<rustls::ServerConfig>, Box<dyn std::error::Error>> {
+        if let Some(config) = self.hosts.lock().unwrap().get(host) {
+            return Ok(config.clone());
+        }
+        let key = KeyPair::generate()?;
+        let mut params = CertificateParams::new(vec![host.to_string()])?;
+        params.distinguished_name.push(DnType::CommonName, host);
+        let leaf = params.signed_by(&key, &self.certificate, &self.key)?;
+        let chain = vec![CertificateDer::from(leaf.der().to_vec())];
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
+        // ring is the provider the upstream client already uses. It is marked deprecated
+        // for lacking post-quantum key exchange, which this hop, from a sandbox to the
+        // router beside it, does not need.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_single_cert(chain, key)?;
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let config = Arc::new(config);
+        self.hosts
+            .lock()
+            .unwrap()
+            .insert(host.to_string(), config.clone());
+        Ok(config)
+    }
+}
+
+pub async fn serve(listener: TcpListener, router: Arc<Router>) {
+    loop {
+        let Ok((stream, peer)) = listener.accept().await else {
+            continue;
+        };
+        let router = router.clone();
+        tokio::spawn(async move {
+            // A connection that fails has already been logged, or never asked for anything.
+            let _ = connection(stream, peer, router).await;
+        });
+    }
+}
+
+/// The host of a `CONNECT host:443 HTTP/1.1` request, or `None` for anything else.
+fn connect_host(head: &str) -> Option<&str> {
+    let mut parts = head.lines().next()?.split(' ');
+    if parts.next()? != "CONNECT" {
+        return None;
+    }
+    let (host, port) = parts.next()?.rsplit_once(':')?;
+    (port == "443" && !host.is_empty()).then_some(host)
+}
+
+async fn read_head(stream: &mut TcpStream) -> Option<String> {
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    // Byte by byte, so nothing after the blank line is taken from the TLS handshake.
+    while !head.ends_with(b"\r\n\r\n") {
+        if head.len() >= MAX_CONNECT_HEAD || stream.read(&mut byte).await.ok()? == 0 {
+            return None;
+        }
+        head.push(byte[0]);
+    }
+    String::from_utf8(head).ok()
+}
+
+async fn connection(
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    router: Arc<Router>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let head = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_head(&mut stream))
+        .await
+        .ok()
+        .flatten();
+    let host = head.as_deref().and_then(connect_host).map(str::to_string);
+    let allowed = host
+        .as_deref()
+        .filter(|host| router.route_for_host(host).is_some());
+    let Some(host) = allowed.map(str::to_string) else {
+        let target = head
+            .as_deref()
+            .and_then(|head| head.lines().next())
+            .and_then(|line| line.split(' ').nth(1))
+            .unwrap_or("");
+        audit(
+            peer,
+            host.as_deref(),
+            "CONNECT",
+            target,
+            None,
+            StatusCode::FORBIDDEN,
+            Some("no route for this host".to_string()),
+        );
+        stream
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+            .await?;
+        return Ok(());
+    };
+
+    let tls = router.authority.tls_for(&host)?;
+    stream
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .await?;
+    let stream =
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, TlsAcceptor::from(tls).accept(stream)).await??;
+
+    let service =
+        hyper::service::service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
+            let router = router.clone();
+            let host = host.clone();
+            async move {
+                let request = request.map(Body::new);
+                Ok::<_, std::convert::Infallible>(router.answer(peer, Some(&host), request).await)
+            }
+        });
+    hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+        .serve_connection(TokioIo::new(stream), service)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::connect_host;
+
+    #[test]
+    fn only_a_connect_to_the_https_port_names_a_host() {
+        assert_eq!(
+            connect_host("CONNECT github.com:443 HTTP/1.1\r\n\r\n"),
+            Some("github.com")
+        );
+        assert_eq!(connect_host("CONNECT github.com:22 HTTP/1.1\r\n\r\n"), None);
+        assert_eq!(connect_host("CONNECT github.com HTTP/1.1\r\n\r\n"), None);
+        assert_eq!(
+            connect_host("GET http://github.com/ HTTP/1.1\r\n\r\n"),
+            None
+        );
+        assert_eq!(connect_host("CONNECT :443 HTTP/1.1\r\n\r\n"), None);
+        assert_eq!(connect_host(""), None);
+    }
+}

@@ -62,7 +62,124 @@ async fn router(secret: &Path) -> String {
         secret.display()
     ))
     .unwrap();
-    format!("http://{}", serve(app(config).unwrap()).await)
+    format!(
+        "http://{}",
+        serve(app(super::router(config).unwrap())).await
+    )
+}
+
+/// A router with one proxy route for `example.test`, sent to a local upstream: GET
+/// anywhere, and POST only where the path ends in /git-upload-pack. Returns the proxy's
+/// address and the router's certificate authority.
+async fn proxy(secret: &Path) -> (String, reqwest::Certificate) {
+    let upstream = serve(axum::Router::new().fallback(upstream)).await;
+    let config: Config = toml::from_str(&format!(
+        r#"
+        listen = "127.0.0.1:0"
+        [[route]]
+        name = "example"
+        host = "example.test"
+        upstream = "http://{upstream}"
+        allow = [
+            {{ methods = ["GET"], path_prefix = "/" }},
+            {{ methods = ["POST"], path_prefix = "/", path_suffix = "/git-upload-pack" }},
+        ]
+        inject = [{{ header = "authorization", value_prefix = "Bearer ", file = "{}" }}]
+        "#,
+        secret.display()
+    ))
+    .unwrap();
+    let router = super::router(config).unwrap();
+    let authority = reqwest::Certificate::from_pem(router.authority.pem.as_bytes()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(super::proxy::serve(listener, router));
+    (format!("http://{address}"), authority)
+}
+
+/// A client inside a sandbox: everything goes through the proxy, and only the router's
+/// own authority is trusted.
+fn sandboxed_client(proxy: &str, authority: reqwest::Certificate) -> reqwest::Client {
+    reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(proxy).unwrap())
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(authority)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_proxied_request_meets_the_route_of_the_host_it_connected_to() {
+    let secret = secret_file("proxy", "real-secret");
+    let (proxy, authority) = proxy(&secret).await;
+    let client = sandboxed_client(&proxy, authority);
+
+    let seen: serde_json::Value = client
+        .get("https://example.test/org/repo/info/refs?service=git-upload-pack")
+        .header("authorization", "Bearer placeholder")
+        // A header cannot send the request to another site behind the same address.
+        .header("host", "attacker.test")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(seen["path"], "/org/repo/info/refs");
+    assert_eq!(seen["query"], "service=git-upload-pack");
+    assert_eq!(seen["headers"]["authorization"], "Bearer real-secret");
+    assert_ne!(seen["headers"]["host"], "attacker.test");
+
+    let status = |method: reqwest::Method, path: &str| {
+        let request = client.request(method, format!("https://example.test{path}"));
+        async move { request.send().await.unwrap().status() }
+    };
+    use reqwest::Method;
+    assert_eq!(status(Method::POST, "/org/repo/git-upload-pack").await, 200);
+    assert_eq!(
+        status(Method::POST, "/org/repo/git-receive-pack").await,
+        403
+    );
+    assert_eq!(status(Method::DELETE, "/org/repo").await, 403);
+}
+
+#[tokio::test]
+async fn the_proxy_refuses_a_host_no_route_names() {
+    let secret = secret_file("proxy-refuse", "real-secret");
+    let (proxy, authority) = proxy(&secret).await;
+    let client = sandboxed_client(&proxy, authority);
+    assert!(client.get("https://other.test/").send().await.is_err());
+    // Plain HTTP through the proxy is not a CONNECT, so it is refused as well.
+    let plain = client.get("http://example.test/").send().await;
+    assert!(plain.is_err() || plain.unwrap().status() == 403);
+}
+
+#[tokio::test]
+async fn a_client_that_does_not_trust_the_router_gets_nothing() {
+    let secret = secret_file("proxy-trust", "real-secret");
+    let (proxy, _authority) = proxy(&secret).await;
+    let client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(&proxy).unwrap())
+        .build()
+        .unwrap();
+    assert!(client.get("https://example.test/").send().await.is_err());
+}
+
+#[tokio::test]
+async fn the_authority_is_offered_to_sandboxes() {
+    let secret = secret_file("ca", "real-secret");
+    let router = router(&secret).await;
+    let pem = client()
+        .get(format!("{router}/ca.pem"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(pem.starts_with("-----BEGIN CERTIFICATE-----"));
+    assert!(!pem.contains("PRIVATE KEY"));
 }
 
 fn secret_file(name: &str, secret: &str) -> std::path::PathBuf {
@@ -222,4 +339,9 @@ fn a_config_that_cannot_work_is_refused() {
     )
     .is_err());
     assert!(parse("name = \"a\"\nprefix = \"/a\"\nupstream = \"http://x\"\ntypo = 1").is_err());
+    assert!(parse("name = \"a\"\nprefix = \"/a\"").is_err());
+    assert!(parse("name = \"a\"\nhost = \"github.com\"").is_ok());
+    assert!(parse("name = \"a\"\nhost = \"*.github.com\"").is_err());
+    assert!(parse("name = \"a\"\nhost = \"github.com\"\nprefix = \"/a\"").is_err());
+    assert!(parse("name = \"a\"\nupstream = \"http://x\"").is_err());
 }

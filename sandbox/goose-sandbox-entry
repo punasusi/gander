@@ -1,0 +1,12 @@
+#!/bin/sh
+# Runs inside the sandbox, before the agent. A sandbox reaches other hosts only through
+# the router's proxy, which answers with certificates from its own authority, so that
+# authority is fetched and made the one the usual tools trust.
+ca="$HOME/router-ca.pem"
+if [ -n "${GOOSE_SANDBOX_ROUTER_URL:-}" ] \
+  && curl -fsS -m 10 -o "$ca" "$GOOSE_SANDBOX_ROUTER_URL/ca.pem" 2>/dev/null; then
+  export SSL_CERT_FILE="$ca" NODE_EXTRA_CA_CERTS="$ca" GIT_SSL_CAINFO="$ca"
+  export CURL_CA_BUNDLE="$ca" REQUESTS_CA_BUNDLE="$ca" PIP_CERT="$ca"
+fi
+# Unquoted on purpose: the command may carry arguments.
+exec ${GOOSE_SANDBOX_AGENT_CMD:?the image must set GOOSE_SANDBOX_AGENT_CMD}

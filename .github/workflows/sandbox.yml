@@ -37,7 +37,7 @@ jobs:
       # shellcheck is preinstalled on the runner image.
       - run: >
           shellcheck --severity=warning
-          sandbox/goose-sandbox-acp sandbox/goose-sandbox-acp-k8s
+          sandbox/goose-sandbox-acp sandbox/goose-sandbox-acp-k8s sandbox/goose-sandbox-entry
           sandbox/*.sh sandbox/k8s/*.sh sandbox/test/*.sh
       - run: python3 -m py_compile sandbox/test/fake_parent.py
       - name: Manifests parse

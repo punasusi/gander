@@ -1,9 +1,15 @@
 //! Egress router for sandboxed subagents.
 //!
-//! A sandbox can reach nothing but this process. Each route maps a path prefix to one
-//! upstream; a request passes only if a rule of that route allows its method and path.
-//! Credentials the sandbox sends are dropped and the configured ones are added, so the
-//! sandbox never holds a real secret. Everything else is refused and logged.
+//! A sandbox can reach nothing but this process. A route names one upstream, and a
+//! request passes only if a rule of that route allows its method and path. Credentials
+//! the sandbox sends are dropped and the configured ones are added, so the sandbox never
+//! holds a real secret. Everything else is refused and logged.
+//!
+//! A sandbox reaches a route in one of two ways:
+//! - by path: `http://router/<prefix>/...`, for clients that take a base URL;
+//! - by host: as an HTTPS proxy (`HTTPS_PROXY`), for clients that do not, such as git.
+//!   The router ends the sandbox's TLS itself with a certificate from its own authority,
+//!   which sandboxes fetch from `/ca.pem`, so these requests meet the same rules.
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -21,6 +27,8 @@ use serde::Deserialize;
 #[serde(deny_unknown_fields)]
 struct Config {
     listen: SocketAddr,
+    /// Where the HTTPS proxy listens. Without it, routes with a `host` cannot be reached.
+    proxy_listen: Option<SocketAddr>,
     #[serde(default, rename = "route")]
     routes: Vec<Route>,
 }
@@ -30,8 +38,11 @@ struct Config {
 struct Route {
     name: String,
     /// Requests under this path go to `upstream`, with the prefix removed.
-    prefix: String,
-    upstream: String,
+    prefix: Option<String>,
+    /// Requests the sandbox makes to this host through the proxy belong to this route.
+    host: Option<String>,
+    /// Defaults to `https://<host>` for a route with a host.
+    upstream: Option<String>,
     /// No rules means nothing is allowed.
     #[serde(default)]
     allow: Vec<Rule>,
@@ -46,6 +57,8 @@ struct Rule {
     #[serde(default)]
     methods: Vec<String>,
     path_prefix: String,
+    /// The path must also end like this, when given.
+    path_suffix: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -81,6 +94,7 @@ const DROPPED: &[&str] = &[
 struct Router {
     config: Config,
     client: reqwest::Client,
+    authority: Authority,
 }
 
 enum Refusal {
@@ -134,6 +148,10 @@ impl Route {
         self.allow.iter().any(|rule| {
             (rule.methods.is_empty() || rule.methods.iter().any(|m| m.eq_ignore_ascii_case(method)))
                 && under(path, &rule.path_prefix)
+                && rule
+                    .path_suffix
+                    .as_ref()
+                    .is_none_or(|suffix| path.ends_with(suffix.as_str()))
         })
     }
 }
@@ -156,24 +174,55 @@ impl Inject {
 }
 
 impl Router {
-    async fn forward(&self, request: Request) -> Result<(String, Response), Refusal> {
+    /// A request that names its route by path prefix.
+    async fn by_path(&self, request: Request) -> Result<(String, Response), Refusal> {
         let path = request.uri().path().to_string();
         if !is_plain(&path) {
             return Err(Refusal::BadPath);
         }
-        let route = self
+        let (route, prefix) = self
             .config
             .routes
             .iter()
-            .find(|route| under(&path, &route.prefix))
+            .filter_map(|route| Some((route, route.prefix.as_deref()?)))
+            .find(|(_, prefix)| under(&path, prefix))
             .ok_or(Refusal::NoRoute)?;
-        let rest = &path[route.prefix.trim_end_matches('/').len()..];
+        let rest = &path[prefix.trim_end_matches('/').len()..];
         let rest = if rest.is_empty() { "/" } else { rest };
-        if !route.allows(request.method().as_str(), rest) {
+        self.forward(route, rest.to_string(), request).await
+    }
+
+    /// A request that arrived through the proxy for `host`. The route is chosen by the
+    /// host the sandbox connected to, never by a header inside the request.
+    async fn by_host(&self, host: &str, request: Request) -> Result<(String, Response), Refusal> {
+        let path = request.uri().path().to_string();
+        if !is_plain(&path) {
+            return Err(Refusal::BadPath);
+        }
+        let route = self.route_for_host(host).ok_or(Refusal::NoRoute)?;
+        self.forward(route, path, request).await
+    }
+
+    fn route_for_host(&self, host: &str) -> Option<&Route> {
+        self.config.routes.iter().find(|route| {
+            route
+                .host
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case(host))
+        })
+    }
+
+    async fn forward(
+        &self,
+        route: &Route,
+        rest: String,
+        request: Request,
+    ) -> Result<(String, Response), Refusal> {
+        if !route.allows(request.method().as_str(), &rest) {
             return Err(Refusal::NotAllowed(route.name.clone()));
         }
 
-        let mut url = format!("{}{}", route.upstream.trim_end_matches('/'), rest);
+        let mut url = format!("{}{}", route.upstream().trim_end_matches('/'), rest);
         if let Some(query) = request.uri().query() {
             url.push('?');
             url.push_str(query);
@@ -223,26 +272,43 @@ impl Router {
             .map_err(|error| Refusal::Upstream(error.to_string()))?;
         Ok((route.name.clone(), response))
     }
+
+    /// Answers one request and writes its line in the audit log: who asked for what, and
+    /// what happened. Never headers or bodies.
+    async fn answer(&self, peer: SocketAddr, host: Option<&str>, request: Request) -> Response {
+        let method = request.method().to_string();
+        let path = request.uri().path().to_string();
+        let result = match host {
+            Some(host) => self.by_host(host, request).await,
+            None => self.by_path(request).await,
+        };
+        let (route, status, refused) = match &result {
+            Ok((route, response)) => (Some(route.clone()), response.status(), None),
+            Err(refusal) => (None, refusal.status(), Some(refusal.reason())),
+        };
+        audit(peer, host, &method, &path, route, status, refused);
+        match result {
+            Ok((_, response)) => response,
+            Err(refusal) => refused_response(refusal.status(), &refusal.reason()),
+        }
+    }
 }
 
-async fn handle(
-    State(router): State<Arc<Router>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    request: Request,
-) -> Response {
-    let method = request.method().to_string();
-    let path = request.uri().path().to_string();
-    let result = router.forward(request).await;
-    let (route, status, refused) = match &result {
-        Ok((route, response)) => (Some(route.clone()), response.status(), None),
-        Err(refusal) => (None, refusal.status(), Some(refusal.reason())),
-    };
-    // The audit log: who asked for what, and what happened. Never headers or bodies.
+fn audit(
+    peer: SocketAddr,
+    host: Option<&str>,
+    method: &str,
+    path: &str,
+    route: Option<String>,
+    status: StatusCode,
+    refused: Option<String>,
+) {
     println!(
         "{}",
         serde_json::json!({
             "ts": SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
             "client": peer.ip().to_string(),
+            "host": host,
             "method": method,
             "path": path,
             "route": route,
@@ -250,26 +316,58 @@ async fn handle(
             "refused": refused,
         })
     );
-    match result {
-        Ok((_, response)) => response,
-        Err(refusal) => Response::builder()
-            .status(refusal.status())
-            .body(Body::from(format!(
-                "goose-sandbox-router: {}\n",
-                refusal.reason()
-            )))
-            .expect("static response"),
+}
+
+fn refused_response(status: StatusCode, reason: &str) -> Response {
+    Response::builder()
+        .status(status)
+        .body(Body::from(format!("goose-sandbox-router: {reason}\n")))
+        .expect("static response")
+}
+
+async fn handle(
+    State(router): State<Arc<Router>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
+) -> Response {
+    if request.method() == axum::http::Method::GET && request.uri().path() == "/ca.pem" {
+        return Response::builder()
+            .header("content-type", "application/x-pem-file")
+            .body(Body::from(router.authority.pem.clone()))
+            .expect("static response");
     }
+    router.answer(peer, None, request).await
 }
 
 impl Config {
     fn check(&self) -> Result<(), String> {
         for route in &self.routes {
-            if !route.prefix.starts_with('/') || route.prefix.trim_end_matches('/').is_empty() {
-                return Err(format!(
-                    "route '{}': prefix must be a path such as /name",
-                    route.name
-                ));
+            match (&route.prefix, &route.host) {
+                (Some(prefix), None) => {
+                    if !prefix.starts_with('/') || prefix.trim_end_matches('/').is_empty() {
+                        return Err(format!(
+                            "route '{}': prefix must be a path such as /name",
+                            route.name
+                        ));
+                    }
+                    if route.upstream.is_none() {
+                        return Err(format!("route '{}': needs an upstream", route.name));
+                    }
+                }
+                (None, Some(host)) => {
+                    if host.is_empty() || host.contains(['/', ':', '*']) {
+                        return Err(format!(
+                            "route '{}': host must be one exact host name",
+                            route.name
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "route '{}': needs either a prefix or a host",
+                        route.name
+                    ))
+                }
             }
             for inject in &route.inject {
                 if inject.file.is_none() && inject.env.is_none() {
@@ -287,15 +385,32 @@ impl Config {
     }
 }
 
-fn app(config: Config) -> Result<axum::Router, Box<dyn std::error::Error>> {
+impl Route {
+    fn upstream(&self) -> String {
+        match (&self.upstream, &self.host) {
+            (Some(upstream), _) => upstream.clone(),
+            (None, Some(host)) => format!("https://{host}"),
+            (None, None) => String::new(),
+        }
+    }
+}
+
+fn router(config: Config) -> Result<Arc<Router>, Box<dyn std::error::Error>> {
     config.check()?;
     // Redirects are not followed: a credential must never travel to a host the route
     // does not name.
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
-    let router = Arc::new(Router { config, client });
-    Ok(axum::Router::new().fallback(handle).with_state(router))
+    Ok(Arc::new(Router {
+        config,
+        client,
+        authority: Authority::new()?,
+    }))
+}
+
+fn app(router: Arc<Router>) -> axum::Router {
+    axum::Router::new().fallback(handle).with_state(router)
 }
 
 #[tokio::main]
@@ -305,7 +420,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("usage: goose-sandbox-router <config.toml>")?;
     let config: Config = toml::from_str(&std::fs::read_to_string(&path)?)?;
     let listen = config.listen;
-    let app = app(config)?;
+    let proxy_listen = config.proxy_listen;
+    let router = router(config)?;
+    if let Some(proxy_listen) = proxy_listen {
+        let listener = tokio::net::TcpListener::bind(proxy_listen).await?;
+        eprintln!("goose-sandbox-router proxying on {proxy_listen}");
+        tokio::spawn(proxy::serve(listener, router.clone()));
+    }
+    let app = app(router);
     let listener = tokio::net::TcpListener::bind(listen).await?;
     eprintln!("goose-sandbox-router listening on {listen}");
     axum::serve(
@@ -320,6 +442,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .await?;
     Ok(())
 }
+
+mod proxy;
+use proxy::Authority;
 
 #[cfg(test)]
 mod tests;
