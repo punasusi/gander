@@ -2,9 +2,10 @@
 # and delete sandbox pods in `goose-sandbox`, and nothing else. Use it with:
 #   kubectl -n goose-parent exec -it deploy/goose-parent -- goose
 #
-# The code is on the persistent volume claim `goose-code`, mounted at /workspace. Something
-# outside this deployment owns that volume and may fetch new commits into it at any time,
-# which only moves remote-tracking refs and leaves the parent's working tree alone.
+# The code is on the persistent volume claim `goose-code`, mounted read-only at /code.
+# Something outside this deployment owns that volume and may fetch new commits into it at
+# any time. The parent never works there: `goose-workspace <repository>` makes it a clone
+# of its own under /workspace, which is scratch space.
 #
 # The model settings below are for local k3d, where the gateway runs on the host.
 apiVersion: apps/v1
@@ -47,11 +48,13 @@ spec:
             capabilities: {drop: [ALL]}
           resources:
             requests: {cpu: 250m, memory: 512Mi}
-            limits: {cpu: "2", memory: 4Gi}
+            limits: {cpu: "2", memory: 4Gi, ephemeral-storage: 8Gi}
           volumeMounts:
+            - {name: code, mountPath: /code, readOnly: true}
             - {name: workspace, mountPath: /workspace}
             - {name: home, mountPath: /home/goose}
       volumes:
-        - name: workspace
-          persistentVolumeClaim: {claimName: goose-code}
+        - name: code
+          persistentVolumeClaim: {claimName: goose-code, readOnly: true}
+        - {name: workspace, emptyDir: {sizeLimit: 5Gi}}
         - {name: home, emptyDir: {sizeLimit: 2Gi}}

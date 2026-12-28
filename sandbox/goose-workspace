@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Makes the parent goose a working copy of its own from the code volume, and prints where
+# it is. The volume is only read: someone else owns it and may fetch into it at any time.
+#
+# usage: goose-workspace <repository> [ref]
+#   <repository>  directory under the code volume (GOOSE_CODE_DIR, default /code)
+#   [ref]         what to start from. Defaults to the newest commit the volume has fetched
+#                 for its default branch, or its checked-out commit if it has no remote.
+set -euo pipefail
+
+source_dir=${GOOSE_CODE_DIR:-/code}/${1:?usage: goose-workspace <repository> [ref]}
+ref=${2:-}
+git -C "$source_dir" rev-parse --git-dir >/dev/null 2>&1 \
+  || { echo "goose-workspace: no git repository at $source_dir" >&2; exit 1; }
+
+work="${GOOSE_WORK_DIR:-/workspace}/$(basename "$1")-$(date +%Y%m%d-%H%M%S)"
+git clone --quiet --no-hardlinks "$source_dir" "$work"
+cd "$work"
+
+# A clone brings the volume's own branches, but what a fetch there updates is its
+# remote-tracking refs. They are brought along as `upstream/...`.
+git config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+git config --add remote.origin.fetch '+refs/remotes/origin/*:refs/remotes/upstream/*'
+git fetch --quiet origin
+
+if [ -z "$ref" ]; then
+  default=$(git -C "$source_dir" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)
+  if [ -n "$default" ] && git rev-parse --verify --quiet "upstream/${default#origin/}" >/dev/null; then
+    ref="upstream/${default#origin/}"
+  fi
+fi
+if [ -n "$ref" ]; then
+  git checkout --quiet -b "work-$(basename "$work")" "$ref"
+fi
+echo "$work"
