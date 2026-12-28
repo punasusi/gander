@@ -27,6 +27,7 @@ use super::{
     nanogpt::NanoGptProvider,
     pi_acp,
     provider_registry::ProviderRegistry,
+    sandbox_acp,
     snowflake_def::SnowflakeProviderDef,
     tetrate::TetrateProvider,
     xai::XaiProvider,
@@ -186,6 +187,11 @@ fn init_registry() -> RwLock<ProviderRegistry> {
             pi_acp::metadata(),
             registrations::pi_acp_inventory(),
             pi_acp::agent_config,
+        );
+        registry.register_agent(
+            sandbox_acp::metadata(),
+            registrations::sandbox_acp_inventory(),
+            sandbox_acp::agent_config,
         );
         #[cfg(feature = "aws-providers")]
         registry.register_with_inventory::<SageMakerTgiProvider>(

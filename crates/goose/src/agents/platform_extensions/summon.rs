@@ -935,14 +935,16 @@ impl SummonClient {
         let subagent_config = self
             .resolve_subagent_config(&params, &recipe, parent)
             .map_err(|e| format!("Failed to resolve subagent config: {e}"))?;
-        crate::providers::get_from_registry(&subagent_config.provider_name)
+        let runs_on_agent = crate::providers::get_from_registry(&subagent_config.provider_name)
             .await
             .map_err(|_| {
                 format!(
                     "Provider '{}' cannot be reconstructed for a subagent",
                     subagent_config.provider_name
                 )
-            })?;
+            })?
+            .agent()
+            .is_some();
 
         let max_turns = subagent_config.max_turns;
         recipe
@@ -954,7 +956,8 @@ impl SummonClient {
                 max_turns: None,
             })
             .max_turns = Some(max_turns);
-        if recipe.response.is_none() {
+        // An agent never receives `final_output`, so its last answer is its outcome.
+        if recipe.response.is_none() && !runs_on_agent {
             recipe.response = Some(Response {
                 json_schema: serde_json::json!({
                     "type": "object",
@@ -963,12 +966,11 @@ impl SummonClient {
                 }),
             });
         }
-        recipe
-            .response
-            .as_ref()
-            .unwrap()
-            .validate()
-            .map_err(|e| format!("Invalid delegate response schema: {e}"))?;
+        if let Some(response) = &recipe.response {
+            response
+                .validate()
+                .map_err(|e| format!("Invalid delegate response schema: {e}"))?;
+        }
 
         let mut extension_data = ExtensionData::default();
         EnabledExtensionsState::new(subagent_config.extensions)

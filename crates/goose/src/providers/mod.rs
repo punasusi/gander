@@ -80,6 +80,7 @@ pub(crate) mod private_file;
 pub mod provider_registry;
 pub mod provider_secrets;
 pub mod provider_test;
+pub mod sandbox_acp;
 mod retry {
     pub use oi_kit_providers::retry::*;
 }
@@ -108,6 +109,7 @@ pub fn is_acp_provider(name: &str) -> bool {
             | copilot_acp::COPILOT_ACP_PROVIDER_NAME
             | cursor_agent::CURSOR_AGENT_PROVIDER_NAME
             | pi_acp::PI_ACP_PROVIDER_NAME
+            | sandbox_acp::SANDBOX_ACP_PROVIDER_NAME
     )
 }
 

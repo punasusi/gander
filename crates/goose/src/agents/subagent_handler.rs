@@ -147,6 +147,9 @@ impl ForegroundSubagentRunner {
             ended: false,
         };
         let run_result = self.run_to_end(&subagent, cancel.clone(), &to_parent).await;
+        // Asked before the session is released, which stops the agent.
+        let runs_on_agent = self.services.runs_on_agent(&subagent).await;
+        let changes_note = self.services.sandbox_changes_note(&subagent).await;
         ending.end().await;
         let stopped = cancel.is_cancelled();
         let subagent = match self.session_manager().get_session(&subagent.id, true).await {
@@ -165,6 +168,14 @@ impl ForegroundSubagentRunner {
         }
         if let Err(error) = run_result {
             return SubagentOutcome::Failed(error.to_string());
+        }
+        if runs_on_agent {
+            if let Some(answer) = agent_answer(latest_turn) {
+                return SubagentOutcome::Completed(match changes_note {
+                    Some(note) => format!("{answer}\n\n{note}"),
+                    None => answer,
+                });
+            }
         }
         SubagentOutcome::Failed(failure_reason(latest_turn))
     }
@@ -254,6 +265,20 @@ fn asks_for_a_decision(message: &Message) -> bool {
                 )
         )
     })
+}
+
+/// What an agent-backed subagent said last. Such an agent is never given `final_output`,
+/// so a turn that ended without an error is taken as finished.
+fn agent_answer(messages: &[Message]) -> Option<String> {
+    let last = messages.last()?;
+    if last.role != rmcp::model::Role::Assistant
+        || last.error().is_some()
+        || last.error_kind().is_some()
+    {
+        return None;
+    }
+    let text = last.as_concat_text();
+    (!text.trim().is_empty()).then_some(text)
 }
 
 fn failure_reason(messages: &[Message]) -> String {

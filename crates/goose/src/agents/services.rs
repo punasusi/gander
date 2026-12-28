@@ -801,7 +801,17 @@ impl StateMachineServices {
     }
 
     /// Never builds the backend, so the question does not start an agent.
-    async fn runs_on_agent(&self, session: &Session) -> bool {
+    /// Where a sandboxed agent's changes are, for the session that delegated to it.
+    pub(super) async fn sandbox_changes_note(&self, session: &Session) -> Option<String> {
+        match self.providers.pinned(session).await {
+            Some(Backend::Agent(agent)) => {
+                crate::providers::sandbox_acp::changes_note(&agent.config).await
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) async fn runs_on_agent(&self, session: &Session) -> bool {
         match self.providers.pinned(session).await {
             Some(backend) => matches!(backend, Backend::Agent(_)),
             None => match provider_name_for(session) {

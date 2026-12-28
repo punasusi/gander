@@ -21,6 +21,7 @@ use crate::providers::muse_code_def;
 use crate::providers::ollama::OLLAMA_PROVIDER_NAME;
 use crate::providers::openai::{OPEN_AI_DEFAULT_BASE_PATH, OPEN_AI_PROVIDER_NAME};
 use crate::providers::pi_acp::{PI_ACP_BINARY, PI_ACP_PROVIDER_NAME};
+use crate::providers::sandbox_acp::{SANDBOX_ACP_BINARY, SANDBOX_ACP_PROVIDER_NAME};
 use crate::providers::xai_oauth::TokenCache as XaiOAuthTokenCache;
 use oi_kit_providers::azure_foundry::{endpoint_kind, EndpointKind, AZURE_FOUNDRY_PROVIDER_NAME};
 
@@ -267,6 +268,10 @@ pub fn cursor_agent_inventory() -> InventoryRegistration {
 
 pub fn pi_acp_inventory() -> InventoryRegistration {
     acp_inventory(PI_ACP_PROVIDER_NAME, PI_ACP_BINARY, true)
+}
+
+pub fn sandbox_acp_inventory() -> InventoryRegistration {
+    acp_inventory(SANDBOX_ACP_PROVIDER_NAME, SANDBOX_ACP_BINARY, false)
 }
 
 #[cfg(test)]
