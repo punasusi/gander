@@ -14,6 +14,10 @@ upstream = "https://api.anthropic.com"
 allow = [{ methods = ["POST"], path_prefix = "/v1/messages" }]
 # For an API key instead: { header = "x-api-key", file = "/secrets/anthropic" }
 inject = [{ header = "authorization", value_prefix = "Bearer ", file = "/secrets/anthropic" }]
+# Requests, not tokens or money: one sandbox may send this many in a minute and in an
+# hour, and all sandboxes together this many in a day. Over a limit the router answers
+# 429 and nothing is sent upstream. Counts start again when the router restarts.
+limit = { client_per_minute = 60, client_per_hour = 600, all_per_day = 5000 }
 
 # Reading from GitHub over HTTPS, enough for `git clone` and `git fetch` of public
 # repositories. Pushing (git-receive-pack) is not allowed, and no credential is added.

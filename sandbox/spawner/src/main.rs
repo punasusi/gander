@@ -6,6 +6,9 @@
 //! its removal. It cannot choose an image, a command, limits, or anything else about the
 //! pod, and it can name only sandboxes whose random id it was given.
 //!
+//! Each start is logged with the sandbox's id and address. The router logs the address a
+//! request came from, so the two logs together say which sandbox sent what.
+//!
 //! One connection carries one request: a line of JSON, answered by a line of JSON, with
 //! raw bytes after either where the request calls for them.
 //!
@@ -288,6 +291,23 @@ async fn create(
     filled.map(|()| id)
 }
 
+async fn address(settings: &Settings, id: &str) -> Option<String> {
+    let output = settings
+        .in_sandboxes()
+        .args([
+            "get",
+            "pod",
+            &pod_name(id),
+            "-o",
+            "jsonpath={.status.podIP}",
+        ])
+        .output()
+        .await
+        .ok()?;
+    let address = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!address.is_empty()).then_some(address)
+}
+
 async fn fill(
     settings: &Settings,
     id: &str,
@@ -398,12 +418,14 @@ async fn connection(stream: TcpStream, peer: SocketAddr, settings: Arc<Settings>
         Err(_) => ("invalid", None),
     };
     let mut id = id;
+    let mut sandbox_address = None;
     let result = match request {
         Err(error) => Err(error),
         Ok(Request::Create { workspace_bytes }) => {
             let created = create(&settings, workspace_bytes, &mut reader).await;
             if let Ok(created) = &created {
                 id = Some(created.clone());
+                sandbox_address = address(&settings, created).await;
                 reply(&mut writer, json!({"ok": true, "id": created})).await;
             }
             created.map(|_| ())
@@ -429,6 +451,7 @@ async fn connection(stream: TcpStream, peer: SocketAddr, settings: Arc<Settings>
             "client": peer.ip().to_string(),
             "op": op,
             "id": id,
+            "sandbox_address": sandbox_address,
             "error": result.err(),
         })
     );

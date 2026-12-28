@@ -10,11 +10,14 @@
 //! - by host: as an HTTPS proxy (`HTTPS_PROXY`), for clients that do not, such as git.
 //!   The router ends the sandbox's TLS itself with a certificate from its own authority,
 //!   which sandboxes fetch from `/ca.pem`, so these requests meet the same rules.
+//!
+//! A sandbox is known by the address it calls from, which is its pod's. A route may limit
+//! how many requests one sandbox, and all of them together, may send through it.
 
-use std::collections::HashSet;
-use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Request, State};
@@ -48,6 +51,89 @@ struct Route {
     allow: Vec<Rule>,
     #[serde(default)]
     inject: Vec<Inject>,
+    #[serde(default)]
+    limit: Limit,
+}
+
+/// How many allowed requests a route forwards. A request over a limit is answered with
+/// 429 and never reaches the upstream. Counts are kept in memory and start again when
+/// the router does.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct Limit {
+    /// By one sandbox in any minute.
+    client_per_minute: Option<u32>,
+    /// By one sandbox in any hour.
+    client_per_hour: Option<u32>,
+    /// By all sandboxes together in any day: the ceiling on what a credential can be
+    /// used for, whatever the sandboxes do.
+    all_per_day: Option<u32>,
+}
+
+const MINUTE: Duration = Duration::from_secs(60);
+const HOUR: Duration = Duration::from_secs(3600);
+const DAY: Duration = Duration::from_secs(86400);
+
+#[derive(Clone, Copy)]
+struct Window {
+    started: Instant,
+    count: u32,
+}
+
+impl Window {
+    fn new(now: Instant) -> Self {
+        Self {
+            started: now,
+            count: 0,
+        }
+    }
+
+    fn is_full(&mut self, now: Instant, length: Duration, limit: Option<u32>) -> bool {
+        if now.duration_since(self.started) >= length {
+            *self = Self::new(now);
+        }
+        limit.is_some_and(|limit| self.count >= limit)
+    }
+}
+
+#[derive(Default)]
+struct Usage {
+    /// Per route and sandbox: the current minute and hour.
+    clients: HashMap<(String, IpAddr), (Window, Window)>,
+    /// Per route: the current day.
+    routes: HashMap<String, Window>,
+}
+
+impl Usage {
+    /// Counts one request, unless a limit of the route is reached; then says which.
+    fn take(&mut self, route: &Route, client: IpAddr, now: Instant) -> Result<(), &'static str> {
+        // Sandboxes come and go; what they leave behind is dropped once it is stale.
+        if self.clients.len() > 10_000 {
+            self.clients
+                .retain(|_, (_, hour)| now.duration_since(hour.started) < HOUR);
+        }
+        let (minute, hour) = self
+            .clients
+            .entry((route.name.clone(), client))
+            .or_insert((Window::new(now), Window::new(now)));
+        let day = self
+            .routes
+            .entry(route.name.clone())
+            .or_insert(Window::new(now));
+        if minute.is_full(now, MINUTE, route.limit.client_per_minute) {
+            return Err("this sandbox's requests per minute");
+        }
+        if hour.is_full(now, HOUR, route.limit.client_per_hour) {
+            return Err("this sandbox's requests per hour");
+        }
+        if day.is_full(now, DAY, route.limit.all_per_day) {
+            return Err("all sandboxes' requests per day");
+        }
+        minute.count += 1;
+        hour.count += 1;
+        day.count += 1;
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -95,12 +181,14 @@ struct Router {
     config: Config,
     client: reqwest::Client,
     authority: Authority,
+    usage: Mutex<Usage>,
 }
 
 enum Refusal {
     NoRoute,
     BadPath,
     NotAllowed(String),
+    Limited(String, &'static str),
     Secret(String),
     Upstream(String),
 }
@@ -110,6 +198,7 @@ impl Refusal {
         match self {
             Refusal::NoRoute | Refusal::NotAllowed(_) => StatusCode::FORBIDDEN,
             Refusal::BadPath => StatusCode::BAD_REQUEST,
+            Refusal::Limited(..) => StatusCode::TOO_MANY_REQUESTS,
             Refusal::Secret(_) | Refusal::Upstream(_) => StatusCode::BAD_GATEWAY,
         }
     }
@@ -119,6 +208,9 @@ impl Refusal {
             Refusal::NoRoute => "no route for this path".into(),
             Refusal::BadPath => "path is not in plain form".into(),
             Refusal::NotAllowed(route) => format!("not allowed by route '{route}'"),
+            Refusal::Limited(route, limit) => {
+                format!("route '{route}' has reached its limit on {limit}")
+            }
             Refusal::Secret(route) => format!("credential for route '{route}' is unavailable"),
             Refusal::Upstream(error) => format!("upstream failed: {error}"),
         }
@@ -175,7 +267,11 @@ impl Inject {
 
 impl Router {
     /// A request that names its route by path prefix.
-    async fn by_path(&self, request: Request) -> Result<(String, Response), Refusal> {
+    async fn by_path(
+        &self,
+        client: IpAddr,
+        request: Request,
+    ) -> Result<(String, Response), Refusal> {
         let path = request.uri().path().to_string();
         if !is_plain(&path) {
             return Err(Refusal::BadPath);
@@ -189,18 +285,23 @@ impl Router {
             .ok_or(Refusal::NoRoute)?;
         let rest = &path[prefix.trim_end_matches('/').len()..];
         let rest = if rest.is_empty() { "/" } else { rest };
-        self.forward(route, rest.to_string(), request).await
+        self.forward(route, client, rest.to_string(), request).await
     }
 
     /// A request that arrived through the proxy for `host`. The route is chosen by the
     /// host the sandbox connected to, never by a header inside the request.
-    async fn by_host(&self, host: &str, request: Request) -> Result<(String, Response), Refusal> {
+    async fn by_host(
+        &self,
+        client: IpAddr,
+        host: &str,
+        request: Request,
+    ) -> Result<(String, Response), Refusal> {
         let path = request.uri().path().to_string();
         if !is_plain(&path) {
             return Err(Refusal::BadPath);
         }
         let route = self.route_for_host(host).ok_or(Refusal::NoRoute)?;
-        self.forward(route, path, request).await
+        self.forward(route, client, path, request).await
     }
 
     fn route_for_host(&self, host: &str) -> Option<&Route> {
@@ -215,12 +316,18 @@ impl Router {
     async fn forward(
         &self,
         route: &Route,
+        client: IpAddr,
         rest: String,
         request: Request,
     ) -> Result<(String, Response), Refusal> {
         if !route.allows(request.method().as_str(), &rest) {
             return Err(Refusal::NotAllowed(route.name.clone()));
         }
+        self.usage
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take(route, client, Instant::now())
+            .map_err(|limit| Refusal::Limited(route.name.clone(), limit))?;
 
         let mut url = format!("{}{}", route.upstream().trim_end_matches('/'), rest);
         if let Some(query) = request.uri().query() {
@@ -279,8 +386,8 @@ impl Router {
         let method = request.method().to_string();
         let path = request.uri().path().to_string();
         let result = match host {
-            Some(host) => self.by_host(host, request).await,
-            None => self.by_path(request).await,
+            Some(host) => self.by_host(peer.ip(), host, request).await,
+            None => self.by_path(peer.ip(), request).await,
         };
         let (route, status, refused) = match &result {
             Ok((route, response)) => (Some(route.clone()), response.status(), None),
@@ -406,6 +513,7 @@ fn router(config: Config) -> Result<Arc<Router>, Box<dyn std::error::Error>> {
         config,
         client,
         authority: Authority::new()?,
+        usage: Mutex::default(),
     }))
 }
 

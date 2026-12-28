@@ -345,3 +345,96 @@ fn a_config_that_cannot_work_is_refused() {
     assert!(parse("name = \"a\"\nhost = \"github.com\"\nprefix = \"/a\"").is_err());
     assert!(parse("name = \"a\"\nupstream = \"http://x\"").is_err());
 }
+
+fn limited_route(limit: &str) -> Route {
+    toml::from_str(&format!(
+        r#"
+        name = "llm"
+        prefix = "/llm"
+        upstream = "http://127.0.0.1:1"
+        limit = {limit}
+        "#
+    ))
+    .unwrap()
+}
+
+fn sandbox(last: u8) -> IpAddr {
+    IpAddr::from([10, 0, 0, last])
+}
+
+#[test]
+fn one_sandbox_is_held_to_its_limit_and_another_is_not_affected() {
+    let route = limited_route("{ client_per_minute = 2 }");
+    let mut usage = Usage::default();
+    let now = Instant::now();
+    assert!(usage.take(&route, sandbox(1), now).is_ok());
+    assert!(usage.take(&route, sandbox(1), now).is_ok());
+    assert_eq!(
+        usage.take(&route, sandbox(1), now),
+        Err("this sandbox's requests per minute")
+    );
+    assert!(usage.take(&route, sandbox(2), now).is_ok());
+    assert!(usage.take(&route, sandbox(1), now + MINUTE).is_ok());
+}
+
+#[test]
+fn the_hour_limit_outlasts_the_minute() {
+    let route = limited_route("{ client_per_minute = 2, client_per_hour = 3 }");
+    let mut usage = Usage::default();
+    let now = Instant::now();
+    assert!(usage.take(&route, sandbox(1), now).is_ok());
+    assert!(usage.take(&route, sandbox(1), now).is_ok());
+    assert!(usage.take(&route, sandbox(1), now + MINUTE).is_ok());
+    assert_eq!(
+        usage.take(&route, sandbox(1), now + MINUTE),
+        Err("this sandbox's requests per hour")
+    );
+    assert!(usage.take(&route, sandbox(1), now + HOUR).is_ok());
+}
+
+#[test]
+fn all_sandboxes_together_share_the_day() {
+    let route = limited_route("{ all_per_day = 2 }");
+    let mut usage = Usage::default();
+    let now = Instant::now();
+    assert!(usage.take(&route, sandbox(1), now).is_ok());
+    assert!(usage.take(&route, sandbox(2), now).is_ok());
+    assert_eq!(
+        usage.take(&route, sandbox(3), now),
+        Err("all sandboxes' requests per day")
+    );
+    assert!(usage.take(&route, sandbox(3), now + DAY).is_ok());
+}
+
+#[tokio::test]
+async fn a_request_over_the_limit_is_refused_before_the_upstream_sees_it() {
+    let upstream = serve(axum::Router::new().fallback(upstream)).await;
+    let config: Config = toml::from_str(&format!(
+        r#"
+        listen = "127.0.0.1:0"
+        [[route]]
+        name = "llm"
+        prefix = "/llm"
+        upstream = "http://{upstream}"
+        allow = [{{ methods = ["POST"], path_prefix = "/v1/messages" }}]
+        limit = {{ client_per_minute = 1 }}
+        "#
+    ))
+    .unwrap();
+    let router = format!(
+        "http://{}",
+        serve(app(super::router(config).unwrap())).await
+    );
+    let client = reqwest::Client::new();
+    let send = |path: &'static str| client.post(format!("{router}/llm{path}")).send();
+    assert_eq!(send("/v1/messages").await.unwrap().status(), 200);
+    // A request the rules refuse does not use up the limit.
+    assert_eq!(send("/v1/other").await.unwrap().status(), 403);
+    let limited = send("/v1/messages").await.unwrap();
+    assert_eq!(limited.status(), 429);
+    assert!(limited
+        .text()
+        .await
+        .unwrap()
+        .contains("requests per minute"));
+}
