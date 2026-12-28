@@ -30,6 +30,14 @@ k -n goose-router create configmap goose-router-config --from-file=router.toml="
   --dry-run=client -o yaml | k apply -f - >/dev/null
 k -n goose-router create secret generic goose-router-secrets --from-file="$config/secrets" \
   --dry-run=client -o yaml | k apply -f - >/dev/null
+if [ -n "${GOOSE_SANDBOX_K3D_CLUSTER:-}" ] && docker image inspect goose-parent:latest >/dev/null 2>&1; then
+  # The parent goose, limited to DNS, the Kubernetes API and the host's model gateway.
+  k3d image import -c "$GOOSE_SANDBOX_K3D_CLUSTER" goose-parent:latest >/dev/null
+  k apply -f "$here/parent.yaml" >/dev/null
+  cidr=$(docker network inspect "k3d-$GOOSE_SANDBOX_K3D_CLUSTER" --format '{{(index .IPAM.Config 0).Subnet}}')
+  sed "s|K3D_NETWORK_CIDR|$cidr|" "$here/parent-netpol-k3d.yaml" | k apply -f - >/dev/null
+fi
+
 k -n goose-router rollout restart deployment/goose-router >/dev/null
 k -n goose-router rollout status deployment/goose-router --timeout=120s
 echo "router: http://$(k -n goose-router get service goose-router -o jsonpath='{.spec.clusterIP}'):8080"

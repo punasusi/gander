@@ -172,6 +172,24 @@ if $live; then
   sleep 6
 fi
 
+if admin -n goose-parent get deployment goose-parent >/dev/null 2>&1; then
+  echo "parent pod"
+  in_parent() { admin -n goose-parent exec deploy/goose-parent -- sh -c "$1" 2>/dev/null; }
+  pcode() { in_parent "curl -sk -m 5 -o /dev/null -w '%{http_code}' $* 2>/dev/null; true" | tail -c 3; }
+  check "no internet" 000 "$(pcode https://1.1.1.1)"
+  check "cannot reach the router" 000 "$(pcode "http://$router:8080/anthropic/v1/models")"
+  check "may create sandbox pods" yes "$(in_parent 'kubectl auth can-i create pods -n goose-sandbox')"
+  check "may not read the router's secrets" no "$(in_parent 'kubectl auth can-i get secrets -n goose-router')"
+  gateway=$(in_parent 'curl -s -m 8 -o /dev/null -w "%{http_code}" -X POST "$ANTHROPIC_HOST/v1/messages" -H content-type:application/json -d "{}"; true' | tail -c 3)
+  case $gateway in 000) check "reaches its model gateway" "an answer" 000 ;; *) check "reaches its model gateway" ok ok ;; esac
+  if $live; then
+    in_parent 'rm -rf /workspace/e2e && mkdir -p /workspace/e2e && cd /workspace/e2e && printf "def add(a, b):\n    return a - b\n" > calc.py && git init -q' >/dev/null
+    out=$(in_parent 'cd /workspace/e2e && GOOSE_MODE=auto timeout 400 goose run --no-session -t "calc.py here has a bug in add(). Delegate the fix to a subagent, then apply the patch it returns here." 2>&1')
+    check "parent pod's subagent completed" 1 "$(printf '%s' "$out" | grep -c 'Subagent .* completed$')"
+    check "parent pod applied the fix" "    return a + b" "$(in_parent 'sed -n 2p /workspace/e2e/calc.py')"
+  fi
+fi
+
 echo "cleanup"
 stop_holders
 sleep 8
