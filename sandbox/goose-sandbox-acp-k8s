@@ -69,7 +69,7 @@ if [ "${1:-}" = --finalize ]; then
   k delete pod "$name" --grace-period=0 --wait=false >/dev/null 2>&1 || true
   if [ -n "$(write_patch "$run_dir")" ]; then
     printf '%s\n' "$src" >"$run_dir/source-dir"
-    rm -rf "$run_dir/workspace" "$run_dir/baseline.git" "$run_dir/files"
+    rm -rf "$run_dir/workspace" "$run_dir/baseline.git"
     ln -sfn "$run_dir" "$(dirname "$run_dir")/latest"
   else
     rm -rf "$run_dir"
@@ -174,10 +174,9 @@ POD
 k wait --for=condition=Ready "pod/$name" --timeout=180s >/dev/null
 
 # The volume's own directory belongs to the cluster, so only what is inside it is sent.
-# Git-ignored files stay behind, but for those named in GOOSE_SANDBOX_INCLUDE.
-"$(dirname "$self")/goose-sandbox-files" "$run_dir/baseline.git" "$src" >"$run_dir/files"
-tar -C "$src" --null -T "$run_dir/files" -cf - \
-  | k exec -i "$name" -- tar -C /workspace --no-same-owner -xf -
+"$(dirname "$self")/goose-sandbox-pack" "$run_dir/baseline.git" "$src" "$run_dir/workspace.tar"
+k exec -i "$name" -- tar -C /workspace --no-same-owner -xf - <"$run_dir/workspace.tar"
+rm -f "$run_dir/workspace.tar"
 
 target=()
 if [ "$kubeconfig" != in-cluster ]; then target=(--kubeconfig "$kubeconfig" --context "$context"); fi

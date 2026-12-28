@@ -31,6 +31,7 @@ use tokio::process::Command;
 
 const MAX_REQUEST_LINE: u64 = 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const NOTHING_SENT: &str = "nothing sent";
 
 struct Settings {
     listen: SocketAddr,
@@ -403,6 +404,9 @@ async fn read_request(reader: &mut BufReader<OwnedReadHalf>) -> Result<Request, 
             .read_until(b'\n', &mut line),
     )
     .await;
+    if matches!(read, Ok(Ok(0))) {
+        return Err(NOTHING_SENT.to_string());
+    }
     if !matches!(read, Ok(Ok(_))) || !line.ends_with(b"\n") {
         return Err("not a request".to_string());
     }
@@ -413,6 +417,10 @@ async fn connection(stream: TcpStream, peer: SocketAddr, settings: Arc<Settings>
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
     let request = read_request(&mut reader).await;
+    // A connection that says nothing is the cluster checking that this service is up.
+    if request.as_ref().is_err_and(|error| error == NOTHING_SENT) {
+        return;
+    }
     let (op, id) = match &request {
         Ok(request) => (request.name(), request.id().map(str::to_string)),
         Err(_) => ("invalid", None),

@@ -18,7 +18,7 @@
 #                            NAME=value per line, such as the router URL and model
 #                            (default: ~/.config/goose-sandbox/sandbox.env, if present)
 #   GOOSE_SANDBOX_INCLUDE    git-ignored paths to send into the sandbox all the same
-#                            (see goose-sandbox-files); other ignored files stay behind
+#                            (see goose-sandbox-pack); other ignored files stay behind
 #   GOOSE_SANDBOX_STATE_DIR  where staging copies and patches are kept
 #                            (default: ${XDG_STATE_HOME:-~/.local/state}/goose/sandbox)
 set -euo pipefail
@@ -94,10 +94,9 @@ git --git-dir="$run_dir/baseline.git" --work-tree="$src" add -A >/dev/null 2>&1
 git --git-dir="$run_dir/baseline.git" --work-tree="$src" \
   -c user.name=goose-sandbox -c user.email=sandbox@localhost \
   commit -q --allow-empty -m baseline
-# Git-ignored files stay behind, but for those named in GOOSE_SANDBOX_INCLUDE.
-"$(dirname "$self")/goose-sandbox-files" "$run_dir/baseline.git" "$src" >"$run_dir/files"
-tar -C "$src" --null -T "$run_dir/files" -cf - | tar -C "$work" -xf -
-rm -f "$run_dir/files"
+"$(dirname "$self")/goose-sandbox-pack" "$run_dir/baseline.git" "$src" "$run_dir/workspace.tar"
+tar -C "$work" -xf "$run_dir/workspace.tar"
+rm -f "$run_dir/workspace.tar"
 
 # The finalizer waits on a pipe that only this process and the container client hold.
 exec 9> >(setsid "$self" --finalize "$run_dir" "$name" "$src" "$runtime" >/dev/null 2>&1)

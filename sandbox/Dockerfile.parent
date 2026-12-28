@@ -11,7 +11,7 @@ RUN apt-get update \
  && curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl" \
  && echo "$(curl -fsSL "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl.sha256")  /usr/local/bin/kubectl" | sha256sum -c - \
  && chmod +x /usr/local/bin/kubectl
-COPY goose goose-sandbox-acp goose-sandbox-acp-k8s goose-sandbox-acp-spawner goose-sandbox-files goose-workspace /usr/local/bin/
+COPY goose goose-sandbox-acp goose-sandbox-acp-k8s goose-sandbox-acp-spawner goose-sandbox-pack goose-workspace /usr/local/bin/
 ENV GOOSE_DISABLE_KEYRING=1 \
     GOOSE_TELEMETRY_OFF=1 \
     GOOSE_SUBAGENT_PROVIDER=sandbox-acp \

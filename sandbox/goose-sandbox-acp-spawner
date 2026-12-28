@@ -7,7 +7,7 @@
 #
 #   GOOSE_SANDBOX_SPAWNER    host:port of the spawner
 #   GOOSE_SANDBOX_INCLUDE    git-ignored paths to send into the sandbox all the same
-#                            (see goose-sandbox-files); other ignored files stay behind
+#                            (see goose-sandbox-pack); other ignored files stay behind
 #   GOOSE_SANDBOX_STATE_DIR  where patches are kept
 set -euo pipefail
 
@@ -103,10 +103,7 @@ git --git-dir="$run_dir/baseline.git" --work-tree="$src" \
   -c user.name=goose-sandbox -c user.email=sandbox@localhost \
   commit -q --allow-empty -m baseline
 
-# Git-ignored files stay behind, but for those named in GOOSE_SANDBOX_INCLUDE.
-"$(dirname "$self")/goose-sandbox-files" "$run_dir/baseline.git" "$src" >"$run_dir/files"
-tar -C "$src" --null -T "$run_dir/files" -cf "$run_dir/workspace.tar"
-rm -f "$run_dir/files"
+"$(dirname "$self")/goose-sandbox-pack" "$run_dir/baseline.git" "$src" "$run_dir/workspace.tar"
 size=$(stat -c %s "$run_dir/workspace.tar")
 if ! ask "{\"op\":\"create\",\"workspace_bytes\":$size}" "$run_dir/workspace.tar"; then
   echo "goose-sandbox: the spawner refused: $answer" >&2

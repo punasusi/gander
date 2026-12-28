@@ -62,6 +62,10 @@ printf 'def add(a, b):\n    return a - b\n' >"$workspace/calc.py"
 printf 'ignored.txt\nsecret.env\ndeps/\n' >"$workspace/.gitignore"
 printf 'TOKEN=not-for-agents\n' >"$workspace/secret.env"
 mkdir -p "$workspace/deps" && printf 'library\n' >"$workspace/deps/lib.txt"
+# A repository whose own configuration holds a credential, as a remote URL may.
+(cd "$workspace" && git init -q -b main && git add -A \
+  && git -c user.name=e2e -c user.email=e2e@localhost commit -qm first \
+  && git remote add origin https://user:not-for-agents@example.invalid/repo.git)
 # Of what git ignores, only this goes into a sandbox.
 export GOOSE_SANDBOX_INCLUDE="deps"
 
@@ -107,6 +111,8 @@ if start_sandbox iso; then
   code() { in_sandbox iso "curl -sk -m 5 -o /dev/null -w '%{http_code}' $* 2>/dev/null; true" | tail -c 3; }
   check "workspace was copied in" "def add(a, b):" "$(in_sandbox iso 'head -1 /workspace/calc.py')"
   check "git-ignored files stay behind" absent "$(in_sandbox iso 'test -e /workspace/secret.env && echo present || echo absent')"
+  check "the agent has the repository's history" first "$(in_sandbox iso 'git -c safe.directory=/workspace -C /workspace log -1 --format=%s')"
+  check "but not its configuration" 0 "$(in_sandbox iso 'grep -rc not-for-agents /workspace/.git/config; true' | head -1)"
   check "but for those named as exceptions" library "$(in_sandbox iso 'cat /workspace/deps/lib.txt')"
   check "runs as an ordinary user" 1000 "$(in_sandbox iso 'id -u')"
   check "no internet" 000 "$(code https://1.1.1.1)"

@@ -20,6 +20,8 @@ metadata:
   name: goose-router
   namespace: goose-router
 spec:
+  # One, and not more: each router process makes its own certificate authority and keeps
+  # its own request counts, so two would not agree on either.
   replicas: 1
   selector:
     matchLabels: {app: goose-router}
@@ -37,6 +39,12 @@ spec:
           image: goose-sandbox-router:latest
           imagePullPolicy: IfNotPresent
           ports: [{containerPort: 8080}, {containerPort: 8081}]
+          readinessProbe:
+            httpGet: {path: /ca.pem, port: 8080}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: "2", memory: 512Mi}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

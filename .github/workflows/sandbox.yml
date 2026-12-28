@@ -41,7 +41,7 @@ jobs:
       - run: >
           shellcheck --severity=warning
           sandbox/goose-sandbox-acp sandbox/goose-sandbox-acp-k8s sandbox/goose-sandbox-acp-spawner
-          sandbox/goose-sandbox-entry sandbox/goose-sandbox-files sandbox/goose-workspace
+          sandbox/goose-sandbox-entry sandbox/goose-sandbox-pack sandbox/goose-workspace
           sandbox/*.sh sandbox/k8s/*.sh sandbox/test/*.sh
       - run: python3 -m py_compile sandbox/test/fake_parent.py
       - name: Manifests parse

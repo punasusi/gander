@@ -53,6 +53,9 @@ spec:
           image: goose-sandbox-spawner:latest
           imagePullPolicy: IfNotPresent
           ports: [{containerPort: 8090}]
+          readinessProbe:
+            tcpSocket: {port: 8090}
+            periodSeconds: 5
           env:
             # The template's choices. A request cannot change any of them.
             - {name: GOOSE_SPAWNER_IMAGE, value: "goose-sandbox-claude:latest"}

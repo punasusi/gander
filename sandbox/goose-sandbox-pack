@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Packs what of a working directory goes into a sandbox, as a tar archive:
+# - every file that is not git-ignored;
+# - the git-ignored paths named as exceptions;
+# - if the directory is a git repository, a fresh shallow history of the commit it is
+#   on, so the agent has `git status`, `git diff` and a recent `git log`.
+#
+# Ignored files stay out because they are where secrets tend to live (.env, credentials,
+# local settings). The repository's own .git stays out for the same reason, since its
+# config and remotes may carry credentials, and because it can be very large.
+#
+#   GOOSE_SANDBOX_INCLUDE    space-separated paths, relative to the working directory, to
+#                            send although git ignores them. Changes an agent makes to
+#                            them are not part of the patch.
+#   GOOSE_SANDBOX_GIT_DEPTH  how many commits of history to send (default 50; 0 for none)
+#
+# usage: goose-sandbox-pack <baseline-git-dir> <working-dir> <archive>
+# The baseline must already hold the working directory's files (`git add -A`).
+set -euo pipefail
+
+usage="usage: goose-sandbox-pack <baseline-git-dir> <working-dir> <archive>"
+baseline=${1:?$usage} src=${2:?$usage} archive=${3:?$usage}
+depth=${GOOSE_SANDBOX_GIT_DEPTH:-50}
+cd "$src"
+
+{
+  git --git-dir="$baseline" --work-tree=. ls-files -z
+  for path in ${GOOSE_SANDBOX_INCLUDE:-}; do
+    case "/$path/" in
+      */../* | //* | */.git/*)
+        echo "goose-sandbox: GOOSE_SANDBOX_INCLUDE: '$path' may not be sent" >&2
+        exit 1
+        ;;
+    esac
+    if [ -e "$path" ]; then printf '%s\0' "$path"; fi
+  done
+} >"$archive.list"
+tar --null -T "$archive.list" -cf "$archive"
+rm -f "$archive.list"
+
+if [ "$depth" -gt 0 ] && git rev-parse --verify --quiet HEAD >/dev/null 2>&1; then
+  history=$(mktemp -d)
+  trap 'rm -rf "$history"' EXIT
+  top=$(git rev-parse --show-toplevel)
+  if [ "$top" = "$(pwd -P)" ] \
+    && git clone --quiet --no-checkout --depth "$depth" "file://$top" "$history/repo" 2>/dev/null; then
+    git -C "$history/repo" remote remove origin
+    # An index that matches the commit, so that in the sandbox uncommitted work shows up
+    # as changes and not as everything deleted.
+    git --git-dir="$history/repo/.git" --work-tree=. reset --quiet
+    tar -C "$history/repo" -rf "$archive" .git
+  fi
+fi
