@@ -1,0 +1,13 @@
+# Copy to ~/.config/goose-sandbox/router.toml. Secrets go in ~/.config/goose-sandbox/secrets/
+# (one file per secret), which the router sees as /secrets.
+listen = "0.0.0.0:8080"
+
+# Sandbox setting: ANTHROPIC_BASE_URL=http://goose-router:8080/anthropic (Claude Code)
+#              or  ANTHROPIC_HOST=http://goose-router:8080/anthropic     (goose)
+[[route]]
+name = "anthropic"
+prefix = "/anthropic"
+upstream = "https://api.anthropic.com"
+allow = [{ methods = ["POST"], path_prefix = "/v1/messages" }]
+# For an API key instead: { header = "x-api-key", file = "/secrets/anthropic" }
+inject = [{ header = "authorization", value_prefix = "Bearer ", file = "/secrets/anthropic" }]

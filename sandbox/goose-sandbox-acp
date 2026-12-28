@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# Launcher for the `sandbox-acp` provider: runs `goose acp` in a container on a copy of
+# the working directory, and writes what changed as a patch when the session ends.
+#
+# usage: goose-sandbox-acp <host-working-dir> [run-dir]
+#        goose-sandbox-acp --collect <run-dir>   write and print the patch so far
+#
+#   GOOSE_SANDBOX_RUNTIME    container CLI (default: podman if installed, else docker)
+#   GOOSE_SANDBOX_IMAGE      image to run (default: goose-sandbox:latest)
+#   GOOSE_SANDBOX_AGENT_CMD  ACP agent command to run in the container (default: the image's own)
+#   GOOSE_SANDBOX_NETWORK    container network (default: none)
+#   GOOSE_SANDBOX_CPU        CPU limit (default: 2)
+#   GOOSE_SANDBOX_MEMORY     memory limit (default: 4g)
+#   GOOSE_SANDBOX_PASS_ENV   space-separated host variables to copy into the container.
+#                            Interim only: once the router injects credentials this
+#                            should carry nothing secret.
+#   GOOSE_SANDBOX_ENV_FILE   non-secret settings for the agent in the container, one
+#                            NAME=value per line, such as the router URL and model
+#                            (default: ~/.config/goose-sandbox/sandbox.env, if present)
+#   GOOSE_SANDBOX_STATE_DIR  where staging copies and patches are kept
+#                            (default: ${XDG_STATE_HOME:-~/.local/state}/goose/sandbox)
+set -euo pipefail
+
+# GOOSE_SANDBOX_BACKEND=k8s runs the agent in a Kubernetes pod instead (see that script).
+if [ "${GOOSE_SANDBOX_BACKEND:-docker}" = k8s ]; then
+  exec "$(cd "$(dirname "$0")" && pwd)/goose-sandbox-acp-k8s" "$@"
+fi
+
+# Writes what changed in a run's workspace to changes.patch and prints the patch's path,
+# or nothing when there are no changes. Safe to call while the sandbox is still running.
+write_patch() {
+  local run_dir=$1 work="$1/workspace" git_dir="$1/baseline.git"
+  if [ -d "$work" ]; then
+    git --git-dir="$git_dir" --work-tree="$work" add -A >/dev/null 2>&1 || true
+    git --git-dir="$git_dir" --work-tree="$work" diff --cached --binary HEAD \
+      >"$run_dir/changes.patch.tmp" 2>/dev/null || true
+    mv -f "$run_dir/changes.patch.tmp" "$run_dir/changes.patch"
+  fi
+  if [ -s "$run_dir/changes.patch" ]; then echo "$run_dir/changes.patch"; fi
+}
+
+# usage: goose-sandbox-acp --collect <run-dir>
+if [ "${1:-}" = --collect ]; then
+  run_dir=${2:?usage: goose-sandbox-acp --collect <run-dir>}
+  [ -d "$run_dir" ] || exit 0
+  exec 8>"$run_dir.lock"; flock 8
+  write_patch "$run_dir"
+  exit 0
+fi
+
+# The last patch is written by a detached finalizer, not by this process: goose stops an
+# agent with SIGKILL, which no trap survives.
+if [ "${1:-}" = --finalize ]; then
+  run_dir=$2 name=$3 src=$4 runtime=$5
+  cat >/dev/null || true # returns when the launcher and its container client are gone
+  "$runtime" rm -f "$name" >/dev/null 2>&1 || true
+  exec 8>"$run_dir.lock"; flock 8
+  if [ -n "$(write_patch "$run_dir")" ]; then
+    printf '%s\n' "$src" >"$run_dir/source-dir"
+    rm -rf "$run_dir/workspace" "$run_dir/baseline.git"
+    ln -sfn "$run_dir" "$(dirname "$run_dir")/latest"
+  else
+    rm -rf "$run_dir"
+  fi
+  rm -f "$run_dir.lock"
+  exit 0
+fi
+
+src=${1:?usage: goose-sandbox-acp <host-working-dir> [run-dir]}
+src=$(cd "$src" && pwd)
+self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
+
+runtime=${GOOSE_SANDBOX_RUNTIME:-$(command -v podman >/dev/null 2>&1 && echo podman || echo docker)}
+image=${GOOSE_SANDBOX_IMAGE:-goose-sandbox:latest}
+network=${GOOSE_SANDBOX_NETWORK:-none}
+state=${GOOSE_SANDBOX_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/goose/sandbox}
+
+id="$(date +%Y%m%dT%H%M%S)-$$"
+run_dir=${2:-$state/$id}
+id=$(basename "$run_dir")
+work="$run_dir/workspace"
+name="goose-sandbox-$id"
+mkdir -p "$work"
+chmod 700 "$run_dir"
+
+# The baseline lives in a git dir outside the workspace, so the sandbox cannot rewrite it
+# and a .git the workspace already has is left alone.
+snapshot() { git --git-dir="$run_dir/baseline.git" --work-tree="$work" "$@"; }
+
+cp -a "$src/." "$work/"
+git init -q --bare "$run_dir/baseline.git"
+snapshot add -A >/dev/null 2>&1
+snapshot -c user.name=goose-sandbox -c user.email=sandbox@localhost \
+  commit -q --allow-empty -m baseline
+
+# The finalizer waits on a pipe that only this process and the container client hold.
+exec 9> >(setsid "$self" --finalize "$run_dir" "$name" "$src" "$runtime" >/dev/null 2>&1)
+echo "goose-sandbox: changes will be written to $run_dir/changes.patch" >&2
+
+env_args=()
+for var in ${GOOSE_SANDBOX_PASS_ENV:-}; do
+  if [ -n "${!var+x}" ]; then env_args+=(--env "$var"); fi
+done
+env_file=${GOOSE_SANDBOX_ENV_FILE:-$HOME/.config/goose-sandbox/sandbox.env}
+if [ -f "$env_file" ]; then env_args+=(--env-file "$env_file"); fi
+
+user_args=(--user "$(id -u):$(id -g)")
+if [ "$(basename "$runtime")" = podman ]; then user_args+=(--userns keep-id); fi
+
+exec "$runtime" run --rm -i --name "$name" \
+  --network "$network" \
+  --cap-drop ALL --security-opt no-new-privileges \
+  --pids-limit 1024 --cpus "${GOOSE_SANDBOX_CPU:-2}" \
+  --memory "${GOOSE_SANDBOX_MEMORY:-4g}" --memory-swap "${GOOSE_SANDBOX_MEMORY:-4g}" \
+  --read-only --tmpfs /tmp:rw,exec,size=1g \
+  "${user_args[@]}" \
+  --env HOME=/home/goose --tmpfs /home/goose:rw,exec,mode=1777,size=1g \
+  --volume "$work:/workspace" --workdir /workspace \
+  "${env_args[@]}" \
+  "$image" ${GOOSE_SANDBOX_AGENT_CMD:-}

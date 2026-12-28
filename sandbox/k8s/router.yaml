@@ -1,0 +1,170 @@
+# Router and network lockdown for sandboxed subagents.
+#
+# Two namespaces on purpose: whoever may create pods in `goose-sandbox` (the parent goose)
+# must not be able to mount the credential, so it lives in `goose-router`.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: goose-router
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: goose-sandbox
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: goose-router
+  namespace: goose-router
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: goose-router}
+  template:
+    metadata:
+      labels: {app: goose-router}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: router
+          image: goose-sandbox-router:latest
+          imagePullPolicy: IfNotPresent
+          ports: [{containerPort: 8080}]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: config, mountPath: /etc/goose-sandbox, readOnly: true}
+            - {name: secrets, mountPath: /secrets, readOnly: true}
+      volumes:
+        - name: config
+          configMap: {name: goose-router-config}
+        - name: secrets
+          secret: {secretName: goose-router-secrets}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: goose-router
+  namespace: goose-router
+spec:
+  selector: {app: goose-router}
+  ports: [{port: 8080, targetPort: 8080}]
+---
+# Sandboxes may talk to the router and to nothing else: no DNS, no API server, no
+# other pods. They are given the router's address, not its name.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sandbox-egress-router-only
+  namespace: goose-sandbox
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: goose-router}
+          podSelector:
+            matchLabels: {app: goose-router}
+      ports: [{protocol: TCP, port: 8080}]
+---
+# Only sandboxes may reach the router.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: router-ingress-sandboxes-only
+  namespace: goose-router
+spec:
+  podSelector:
+    matchLabels: {app: goose-router}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: goose-sandbox}
+      ports: [{protocol: TCP, port: 8080}]
+---
+# Caps what all sandboxes together may take from the cluster. Every sandbox pod must
+# state its limits to be admitted, which the launcher does.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: sandbox-quota
+  namespace: goose-sandbox
+spec:
+  hard:
+    pods: "10"
+    limits.cpu: "20"
+    limits.memory: 40Gi
+    limits.ephemeral-storage: 40Gi
+    # Nothing a sandbox has any use for.
+    services: "0"
+    persistentvolumeclaims: "0"
+    secrets: "0"
+    configmaps: "1" # the kube-root-ca.crt the cluster puts in every namespace
+---
+# The identity that starts sandboxes: the parent goose, or a developer's launcher. It
+# lives outside `goose-sandbox`, so a sandbox pod can never be started under it.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: goose-parent
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: goose-launcher
+  namespace: goose-parent
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: sandbox-launcher
+  namespace: goose-sandbox
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [create, get, list, watch, delete]
+  - apiGroups: [""]
+    resources: [pods/exec]
+    verbs: [create, get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: sandbox-launcher
+  namespace: goose-sandbox
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: sandbox-launcher}
+subjects:
+  - {kind: ServiceAccount, name: goose-launcher, namespace: goose-parent}
+---
+# The launcher looks up the router's address to hand to sandboxes. Nothing else here.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: router-address-reader
+  namespace: goose-router
+rules:
+  - apiGroups: [""]
+    resources: [services]
+    resourceNames: [goose-router]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: router-address-reader
+  namespace: goose-router
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: router-address-reader}
+subjects:
+  - {kind: ServiceAccount, name: goose-launcher, namespace: goose-parent}

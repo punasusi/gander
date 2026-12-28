@@ -1,0 +1,16 @@
+# Sandbox image that runs Claude Code as the agent, behind the claude-agent-acp adapter.
+# Holds no credentials: the router replaces the placeholder token on the way out.
+FROM node:22-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates git curl ripgrep patch \
+ && rm -rf /var/lib/apt/lists/*
+RUN npm install -g @anthropic-ai/claude-code @agentclientprotocol/claude-agent-acp \
+ && npm cache clean --force
+ENV ANTHROPIC_BASE_URL=http://goose-router:8080/anthropic \
+    CLAUDE_CODE_OAUTH_TOKEN=placeholder-replaced-by-router \
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
+    DISABLE_AUTOUPDATER=1
+WORKDIR /workspace
+# The Kubernetes launcher starts the agent with exec, so it needs the command by name.
+ENV GOOSE_SANDBOX_AGENT_CMD="claude-agent-acp"
+CMD ["claude-agent-acp"]

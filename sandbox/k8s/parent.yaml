@@ -1,0 +1,47 @@
+# A parent goose in the cluster. It runs as `goose-launcher`, so it may start, attach to
+# and delete sandbox pods in `goose-sandbox`, and nothing else. Use it with:
+#   kubectl -n goose-parent exec -it deploy/goose-parent -- goose
+#
+# The model settings below are for local k3d, where the gateway runs on the host.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: goose-parent
+  namespace: goose-parent
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: goose-parent}
+  template:
+    metadata:
+      labels: {app: goose-parent}
+    spec:
+      serviceAccountName: goose-launcher
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: goose
+          image: goose-parent:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - {name: HOME, value: /home/goose}
+            - {name: GOOSE_PROVIDER, value: anthropic}
+            - {name: GOOSE_MODEL, value: claude-sonnet-4-6}
+            - {name: ANTHROPIC_HOST, value: "http://host.k3d.internal:8787"}
+            - {name: ANTHROPIC_API_KEY, value: local-proxy}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 250m, memory: 512Mi}
+            limits: {cpu: "2", memory: 4Gi}
+          volumeMounts:
+            - {name: workspace, mountPath: /workspace}
+            - {name: home, mountPath: /home/goose}
+      volumes:
+        - {name: workspace, emptyDir: {sizeLimit: 2Gi}}
+        - {name: home, emptyDir: {sizeLimit: 2Gi}}

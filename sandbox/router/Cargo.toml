@@ -1,0 +1,21 @@
+[package]
+name = "goose-sandbox-router"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Egress router for sandboxed goose subagents: default-deny allowlist with credential injection"
+
+# Standalone on purpose: not a member of the goose workspace, so the fork's diff stays small.
+[workspace]
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
+toml = "0.8"
+
+[profile.release]
+strip = true

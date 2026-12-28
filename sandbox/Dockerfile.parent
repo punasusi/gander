@@ -1,0 +1,20 @@
+# Image for a parent goose that runs in the cluster and starts sandboxed subagents as pods.
+# The base must have a glibc at least as new as the machine that built the goose binary.
+ARG BASE=ubuntu:25.10
+FROM ${BASE}
+ARG KUBECTL_VERSION=v1.35.0
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates git curl ripgrep patch util-linux \
+ && rm -rf /var/lib/apt/lists/* \
+ && curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl" \
+ && echo "$(curl -fsSL "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl.sha256")  /usr/local/bin/kubectl" | sha256sum -c - \
+ && chmod +x /usr/local/bin/kubectl
+COPY goose goose-sandbox-acp goose-sandbox-acp-k8s /usr/local/bin/
+ENV GOOSE_DISABLE_KEYRING=1 \
+    GOOSE_TELEMETRY_OFF=1 \
+    GOOSE_SUBAGENT_PROVIDER=sandbox-acp \
+    GOOSE_SUBAGENT_MODEL=default \
+    GOOSE_SANDBOX_BACKEND=k8s \
+    GOOSE_SANDBOX_KUBECONFIG=in-cluster
+WORKDIR /workspace
+CMD ["sleep", "infinity"]

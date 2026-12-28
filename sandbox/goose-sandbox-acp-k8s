@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+# Kubernetes backend of goose-sandbox-acp: the agent runs in its own pod. The workspace is
+# streamed into the pod and streamed back out to make the patch; nothing is mounted.
+# Selected with GOOSE_SANDBOX_BACKEND=k8s; takes the same arguments as goose-sandbox-acp.
+#
+# The cluster is always named explicitly; the default kubectl context is never used.
+#   GOOSE_SANDBOX_KUBECONFIG    kubeconfig file (default: ~/.config/goose-sandbox/kubeconfig),
+#                               or "in-cluster" when the launcher itself runs in a pod
+#   GOOSE_SANDBOX_KUBE_CONTEXT  context in it (default: k3d-goose-sandbox)
+#   GOOSE_SANDBOX_NAMESPACE     where sandbox pods run (default: goose-sandbox)
+#   GOOSE_SANDBOX_IMAGE         image to run (default: goose-sandbox-claude:latest)
+#   GOOSE_SANDBOX_DEADLINE      seconds before the cluster stops a pod (default: 14400)
+#   GOOSE_SANDBOX_CPU           CPU limit per sandbox (default: 2)
+#   GOOSE_SANDBOX_MEMORY        memory limit per sandbox (default: 4Gi)
+#   GOOSE_SANDBOX_WORKSPACE_SIZE  size limit of the workspace volume (default: 2Gi)
+#   GOOSE_SANDBOX_STATE_DIR     where patches are kept
+set -euo pipefail
+
+config=${GOOSE_SANDBOX_CONFIG_DIR:-$HOME/.config/goose-sandbox}
+kubeconfig=${GOOSE_SANDBOX_KUBECONFIG:-$config/kubeconfig}
+context=${GOOSE_SANDBOX_KUBE_CONTEXT:-k3d-goose-sandbox}
+namespace=${GOOSE_SANDBOX_NAMESPACE:-goose-sandbox}
+if [ "$kubeconfig" = in-cluster ]; then
+  # The pod's own service account, and the cluster the pod is in.
+  kube() { kubectl "$@"; }
+else
+  kube() { kubectl --kubeconfig "$kubeconfig" --context "$context" "$@"; }
+fi
+k() { kube --namespace "$namespace" "$@"; }
+
+# Replaces the run's local copy of the workspace with what is in the pod now. Keeps the
+# last copy when the pod cannot be reached.
+fetch_workspace() {
+  local run_dir=$1 name=$2 incoming="$1/workspace.incoming"
+  rm -rf "$incoming" && mkdir -p "$incoming"
+  if k exec "$name" -- tar -C /workspace -cf - . 2>/dev/null \
+    | tar -C "$incoming" --no-same-owner -xf - 2>/dev/null; then
+    rm -rf "$run_dir/workspace" && mv "$incoming" "$run_dir/workspace"
+  else
+    rm -rf "$incoming"
+  fi
+}
+
+write_patch() {
+  local run_dir=$1 work="$1/workspace" git_dir="$1/baseline.git"
+  if [ -d "$work" ]; then
+    git --git-dir="$git_dir" --work-tree="$work" add -A >/dev/null 2>&1 || true
+    git --git-dir="$git_dir" --work-tree="$work" diff --cached --binary HEAD \
+      >"$run_dir/changes.patch.tmp" 2>/dev/null || true
+    mv -f "$run_dir/changes.patch.tmp" "$run_dir/changes.patch"
+  fi
+  if [ -s "$run_dir/changes.patch" ]; then echo "$run_dir/changes.patch"; fi
+}
+
+if [ "${1:-}" = --collect ]; then
+  run_dir=${2:?usage: goose-sandbox-acp --collect <run-dir>}
+  [ -d "$run_dir" ] || exit 0
+  exec 8>"$run_dir.lock"; flock 8
+  fetch_workspace "$run_dir" "goose-sandbox-$(basename "$run_dir")"
+  write_patch "$run_dir"
+  exit 0
+fi
+
+if [ "${1:-}" = --finalize ]; then
+  run_dir=$2 name=$3 src=$4
+  cat >/dev/null || true # returns when the launcher and its kubectl are gone
+  exec 8>"$run_dir.lock"; flock 8
+  fetch_workspace "$run_dir" "$name"
+  k delete pod "$name" --grace-period=0 --wait=false >/dev/null 2>&1 || true
+  if [ -n "$(write_patch "$run_dir")" ]; then
+    printf '%s\n' "$src" >"$run_dir/source-dir"
+    rm -rf "$run_dir/workspace" "$run_dir/baseline.git"
+    ln -sfn "$run_dir" "$(dirname "$run_dir")/latest"
+  else
+    rm -rf "$run_dir"
+  fi
+  rm -f "$run_dir.lock"
+  exit 0
+fi
+
+src=${1:?usage: goose-sandbox-acp <host-working-dir> [run-dir]}
+src=$(cd "$src" && pwd)
+self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
+image=${GOOSE_SANDBOX_IMAGE:-goose-sandbox-claude:latest}
+state=${GOOSE_SANDBOX_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/goose/sandbox}
+run_dir=${2:-$state/$(date +%Y%m%dt%H%M%S)-$$}
+name="goose-sandbox-$(basename "$run_dir")"
+mkdir -p "$run_dir"
+chmod 700 "$run_dir"
+
+# From here on the finalizer owns cleanup, whatever happens to this process.
+exec 9> >(setsid "$self" --finalize "$run_dir" "$name" "$src" >/dev/null 2>&1)
+
+# The baseline is taken straight from the source directory; a .git it has is left alone.
+git init -q --bare "$run_dir/baseline.git"
+git --git-dir="$run_dir/baseline.git" --work-tree="$src" add -A >/dev/null 2>&1
+git --git-dir="$run_dir/baseline.git" --work-tree="$src" \
+  -c user.name=goose-sandbox -c user.email=sandbox@localhost \
+  commit -q --allow-empty -m baseline
+
+# Sandboxes have no DNS, so they get the router by address.
+router_ip=$(kube --namespace goose-router get service goose-router -o jsonpath='{.spec.clusterIP}')
+router="http://$router_ip:8080"
+
+k create -f - >/dev/null <<POD
+apiVersion: v1
+kind: Pod
+metadata:
+  name: $name
+  labels: {app: goose-sandbox}
+spec:
+  restartPolicy: Never
+  activeDeadlineSeconds: ${GOOSE_SANDBOX_DEADLINE:-14400}
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    seccompProfile: {type: RuntimeDefault}
+  containers:
+    - name: agent
+      image: $image
+      imagePullPolicy: IfNotPresent
+      command: ["sleep", "infinity"]
+      workingDir: /workspace
+      env:
+        - {name: HOME, value: /home/goose}
+        - {name: GOOSE_SANDBOX_ROUTER_URL, value: "$router"}
+        - {name: ANTHROPIC_BASE_URL, value: "$router/anthropic"}
+        - {name: ANTHROPIC_HOST, value: "$router/anthropic"}
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: {drop: [ALL]}
+      resources:
+        requests: {cpu: 250m, memory: 512Mi}
+        limits:
+          cpu: "${GOOSE_SANDBOX_CPU:-2}"
+          memory: ${GOOSE_SANDBOX_MEMORY:-4Gi}
+          ephemeral-storage: 4Gi
+      volumeMounts:
+        - {name: workspace, mountPath: /workspace}
+        - {name: home, mountPath: /home/goose}
+        - {name: tmp, mountPath: /tmp}
+  volumes:
+    - {name: workspace, emptyDir: {sizeLimit: ${GOOSE_SANDBOX_WORKSPACE_SIZE:-2Gi}}}
+    - {name: home, emptyDir: {sizeLimit: 1Gi}}
+    - {name: tmp, emptyDir: {sizeLimit: 1Gi}}
+POD
+k wait --for=condition=Ready "pod/$name" --timeout=180s >/dev/null
+
+# The volume's own directory belongs to the cluster, so only what is inside it is sent.
+(cd "$src" && find . -mindepth 1 -maxdepth 1 -print0 | tar --null -T - -cf -) \
+  | k exec -i "$name" -- tar -C /workspace --no-same-owner -xf -
+
+target=()
+if [ "$kubeconfig" != in-cluster ]; then target=(--kubeconfig "$kubeconfig" --context "$context"); fi
+exec kubectl "${target[@]}" --namespace "$namespace" \
+  exec -i "$name" -- sh -c 'exec $GOOSE_SANDBOX_AGENT_CMD'
