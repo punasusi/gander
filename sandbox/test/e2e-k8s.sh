@@ -142,6 +142,22 @@ else
   check "sandbox starts" started "did not start"
 fi
 
+echo "orphans"
+if start_sandbox orphan; then
+  # Whoever started it disappears, finalizer included: nothing is left to delete the pod.
+  pkill -9 -f "goose-sandbox-acp-k8s --finalize .*/orphan " 2>/dev/null
+  pkill -9 -f "exec -i goose-sandbox-orphan " 2>/dev/null
+  phase() { admin -n goose-sandbox get pod goose-sandbox-orphan -o jsonpath='{.status.phase}' 2>/dev/null; }
+  for _ in $(seq 1 100); do [ "$(phase)" = Running ] || break; sleep 1; done
+  check "a pod nobody is attached to ends by itself" Succeeded "$(phase)"
+  start_sandbox sweeper >/dev/null
+  check "the next launch clears it away" yes "$(pod_gone orphan 30)"
+  pkill -9 -f "exec -i goose-sandbox-sweeper " 2>/dev/null
+  check "sweeper pod is removed" yes "$(pod_gone sweeper 100)"
+else
+  check "sandbox starts" started "did not start"
+fi
+
 echo "limits"
 if start_sandbox mem GOOSE_SANDBOX_MEMORY=600Mi; then
   check "memory limit is set on the pod" 600Mi "$(admin -n goose-sandbox get pod goose-sandbox-mem -o jsonpath='{.spec.containers[0].resources.limits.memory}')"

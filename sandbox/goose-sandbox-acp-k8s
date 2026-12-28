@@ -98,6 +98,12 @@ git --git-dir="$run_dir/baseline.git" --work-tree="$src" \
   -c user.name=goose-sandbox -c user.email=sandbox@localhost \
   commit -q --allow-empty -m baseline
 
+# Pods that ended by themselves, because whoever started them was gone, are cleared out.
+k delete pod --selector app=goose-sandbox --field-selector status.phase=Succeeded \
+  --wait=false >/dev/null 2>&1 || true
+k delete pod --selector app=goose-sandbox --field-selector status.phase=Failed \
+  --wait=false >/dev/null 2>&1 || true
+
 # Sandboxes have no DNS, so they get the router by address. NO_PROXY must name that
 # address: Claude Code sends even its plain-HTTP calls to the router through HTTPS_PROXY
 # otherwise.
@@ -125,7 +131,17 @@ spec:
     - name: agent
       image: $image
       imagePullPolicy: IfNotPresent
-      command: ["sleep", "infinity"]
+      # The pod lives as long as its agent. If whoever started it dies and nothing is left
+      # to delete it, it still ends by itself: when no agent starts within five minutes,
+      # or a minute after the agent is gone, which leaves time to take the workspace out.
+      command:
+        - sh
+        - -c
+        - |
+          n=0
+          while [ ! -s /tmp/.goose-sandbox-agent ] && [ \$n -lt 300 ]; do sleep 1; n=\$((n + 1)); done
+          while kill -0 "\$(cat /tmp/.goose-sandbox-agent 2>/dev/null)" 2>/dev/null; do sleep 5; done
+          sleep 60
       workingDir: /workspace
       env:
         - {name: HOME, value: /home/goose}

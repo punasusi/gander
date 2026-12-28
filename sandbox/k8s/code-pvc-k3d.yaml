@@ -1,0 +1,12 @@
+# Stands in, on local k3d, for the volume that holds the code in a real cluster. There
+# the claim `goose-code` is provided and kept up to date by something else.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: goose-code
+  namespace: goose-parent
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path
+  resources:
+    requests: {storage: 2Gi}

@@ -8,5 +8,7 @@ if [ -n "${GOOSE_SANDBOX_ROUTER_URL:-}" ] \
   export SSL_CERT_FILE="$ca" NODE_EXTRA_CA_CERTS="$ca" GIT_SSL_CAINFO="$ca"
   export CURL_CA_BUNDLE="$ca" REQUESTS_CA_BUNDLE="$ca" PIP_CERT="$ca"
 fi
+# Lets the pod's own process see when the agent is gone (see the Kubernetes launcher).
+echo $$ >/tmp/.goose-sandbox-agent 2>/dev/null || true
 # Unquoted on purpose: the command may carry arguments.
 exec ${GOOSE_SANDBOX_AGENT_CMD:?the image must set GOOSE_SANDBOX_AGENT_CMD}

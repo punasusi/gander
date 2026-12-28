@@ -33,6 +33,7 @@ k -n goose-router create secret generic goose-router-secrets --from-file="$confi
 if [ -n "${GOOSE_SANDBOX_K3D_CLUSTER:-}" ] && docker image inspect goose-parent:latest >/dev/null 2>&1; then
   # The parent goose, limited to DNS, the Kubernetes API and the host's model gateway.
   k3d image import -c "$GOOSE_SANDBOX_K3D_CLUSTER" goose-parent:latest >/dev/null
+  k apply -f "$here/code-pvc-k3d.yaml" >/dev/null
   k apply -f "$here/parent.yaml" >/dev/null
   cidr=$(docker network inspect "k3d-$GOOSE_SANDBOX_K3D_CLUSTER" --format '{{(index .IPAM.Config 0).Subnet}}')
   sed "s|K3D_NETWORK_CIDR|$cidr|" "$here/parent-netpol-k3d.yaml" | k apply -f - >/dev/null

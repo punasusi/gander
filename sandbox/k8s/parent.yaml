@@ -2,6 +2,10 @@
 # and delete sandbox pods in `goose-sandbox`, and nothing else. Use it with:
 #   kubectl -n goose-parent exec -it deploy/goose-parent -- goose
 #
+# The code is on the persistent volume claim `goose-code`, mounted at /workspace. Something
+# outside this deployment owns that volume and may fetch new commits into it at any time,
+# which only moves remote-tracking refs and leaves the parent's working tree alone.
+#
 # The model settings below are for local k3d, where the gateway runs on the host.
 apiVersion: apps/v1
 kind: Deployment
@@ -33,6 +37,11 @@ spec:
             - {name: GOOSE_MODEL, value: claude-sonnet-4-6}
             - {name: ANTHROPIC_HOST, value: "http://host.k3d.internal:8787"}
             - {name: ANTHROPIC_API_KEY, value: local-proxy}
+            # Whoever fetches into the volume may be another user; git would otherwise
+            # refuse to work in a repository it does not own.
+            - {name: GIT_CONFIG_COUNT, value: "1"}
+            - {name: GIT_CONFIG_KEY_0, value: safe.directory}
+            - {name: GIT_CONFIG_VALUE_0, value: "*"}
           securityContext:
             allowPrivilegeEscalation: false
             capabilities: {drop: [ALL]}
@@ -43,5 +52,6 @@ spec:
             - {name: workspace, mountPath: /workspace}
             - {name: home, mountPath: /home/goose}
       volumes:
-        - {name: workspace, emptyDir: {sizeLimit: 2Gi}}
+        - name: workspace
+          persistentVolumeClaim: {claimName: goose-code}
         - {name: home, emptyDir: {sizeLimit: 2Gi}}
