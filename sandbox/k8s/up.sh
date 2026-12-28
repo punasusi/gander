@@ -34,6 +34,12 @@ k apply -f "$here/spawner.yaml" >/dev/null
 k -n goose-spawner rollout restart deployment/goose-spawner >/dev/null
 k -n goose-router create configmap goose-router-config --from-file=router.toml="$config/router.toml" \
   --dry-run=client -o yaml | k apply -f - >/dev/null
+# Made once and kept: the router's certificate authority has to stay the same across
+# restarts for running sandboxes to go on trusting it.
+if [ ! -s "$config/secrets/router-authority-key" ]; then
+  (umask 077 && "$here/../router/target/release/goose-sandbox-router" --new-authority-key \
+    >"$config/secrets/router-authority-key")
+fi
 k -n goose-router create secret generic goose-router-secrets --from-file="$config/secrets" \
   --dry-run=client -o yaml | k apply -f - >/dev/null
 if [ -n "${GOOSE_SANDBOX_K3D_CLUSTER:-}" ] && docker image inspect goose-parent:latest >/dev/null 2>&1; then

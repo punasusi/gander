@@ -24,8 +24,12 @@ use crate::{audit, Router};
 const MAX_CONNECT_HEAD: usize = 8 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// The router's own certificate authority. It is made anew each time the router starts
-/// and its key never leaves the process; sandboxes fetch the certificate from `/ca.pem`.
+/// The router's own certificate authority; sandboxes fetch its certificate from `/ca.pem`.
+///
+/// Without a key it is made anew each time the router starts, and a sandbox that fetched
+/// the certificate before a restart no longer trusts the router after it. Given the same
+/// key, every start makes an authority of the same name and key, which is what a
+/// certificate is recognised by, so sandboxes go on trusting it.
 pub struct Authority {
     pub pem: String,
     certificate: rcgen::Certificate,
@@ -35,8 +39,11 @@ pub struct Authority {
 }
 
 impl Authority {
-    pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
-        let key = KeyPair::generate()?;
+    pub fn new(key_pem: Option<&str>) -> Result<Self, Box<dyn std::error::Error>> {
+        let key = match key_pem {
+            Some(pem) => KeyPair::from_pem(pem)?,
+            None => KeyPair::generate()?,
+        };
         let mut params = CertificateParams::default();
         params
             .distinguished_name

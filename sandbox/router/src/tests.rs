@@ -438,3 +438,52 @@ async fn a_request_over_the_limit_is_refused_before_the_upstream_sees_it() {
         .unwrap()
         .contains("requests per minute"));
 }
+
+#[tokio::test]
+async fn a_router_given_its_key_again_is_still_trusted_after_a_restart() {
+    let key = rcgen::KeyPair::generate().unwrap().serialize_pem();
+    let key_file = secret_file("authority-key", &key);
+    // What a sandbox fetched from the router that ran before.
+    let before = Authority::new(Some(&key)).unwrap();
+    let fetched = reqwest::Certificate::from_pem(before.pem.as_bytes()).unwrap();
+
+    let upstream = serve(axum::Router::new().fallback(upstream)).await;
+    let config: Config = toml::from_str(&format!(
+        r#"
+        listen = "127.0.0.1:0"
+        authority_key = "{}"
+        [[route]]
+        name = "example"
+        host = "example.test"
+        upstream = "http://{upstream}"
+        allow = [{{ methods = ["GET"], path_prefix = "/" }}]
+        "#,
+        key_file.display()
+    ))
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(super::proxy::serve(
+        listener,
+        super::router(config).unwrap(),
+    ));
+
+    let response = sandboxed_client(&proxy, fetched)
+        .get("https://example.test/")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+}
+
+#[tokio::test]
+async fn a_router_without_its_key_is_not_trusted_after_a_restart() {
+    let secret = secret_file("proxy-restart", "real-secret");
+    let (_, before) = proxy(&secret).await;
+    let (proxy, _) = proxy(&secret).await;
+    let result = sandboxed_client(&proxy, before)
+        .get("https://example.test/")
+        .send()
+        .await;
+    assert!(result.is_err());
+}

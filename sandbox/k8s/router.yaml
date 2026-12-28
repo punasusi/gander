@@ -20,8 +20,8 @@ metadata:
   name: goose-router
   namespace: goose-router
 spec:
-  # One, and not more: each router process makes its own certificate authority and keeps
-  # its own request counts, so two would not agree on either.
+  # One, and not more: each router process keeps its own request counts, so two would
+  # each allow a route's limit.
   replicas: 1
   selector:
     matchLabels: {app: goose-router}

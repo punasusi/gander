@@ -4,6 +4,9 @@ listen = "0.0.0.0:8080"
 # The HTTPS proxy, for routes that name a `host`. Sandboxes use it as HTTPS_PROXY and
 # trust the router's own authority, which they fetch from /ca.pem.
 proxy_listen = "0.0.0.0:8081"
+# The private key of that authority, made once by k8s/up.sh. With it, sandboxes go on
+# trusting the router after it restarts; without it each start makes a new authority.
+authority_key = "/secrets/router-authority-key"
 
 # Sandbox setting: ANTHROPIC_BASE_URL=http://goose-router:8080/anthropic (Claude Code)
 #              or  ANTHROPIC_HOST=http://goose-router:8080/anthropic     (goose)

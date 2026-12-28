@@ -32,6 +32,10 @@ struct Config {
     listen: SocketAddr,
     /// Where the HTTPS proxy listens. Without it, routes with a `host` cannot be reached.
     proxy_listen: Option<SocketAddr>,
+    /// File holding the private key of the router's certificate authority, as made by
+    /// `goose-sandbox-router --new-authority-key`. Without it the authority lasts only
+    /// until the router stops.
+    authority_key: Option<String>,
     #[serde(default, rename = "route")]
     routes: Vec<Route>,
 }
@@ -509,10 +513,18 @@ fn router(config: Config) -> Result<Arc<Router>, Box<dyn std::error::Error>> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
+    let authority = match &config.authority_key {
+        Some(file) => {
+            let key = std::fs::read_to_string(file)
+                .map_err(|error| format!("authority_key {file}: {error}"))?;
+            Authority::new(Some(&key))?
+        }
+        None => Authority::new(None)?,
+    };
     Ok(Arc::new(Router {
         config,
         client,
-        authority: Authority::new()?,
+        authority,
         usage: Mutex::default(),
     }))
 }
@@ -525,7 +537,11 @@ fn app(router: Arc<Router>) -> axum::Router {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::args()
         .nth(1)
-        .ok_or("usage: goose-sandbox-router <config.toml>")?;
+        .ok_or("usage: goose-sandbox-router <config.toml> | --new-authority-key")?;
+    if path == "--new-authority-key" {
+        print!("{}", rcgen::KeyPair::generate()?.serialize_pem());
+        return Ok(());
+    }
     let config: Config = toml::from_str(&std::fs::read_to_string(&path)?)?;
     let listen = config.listen;
     let proxy_listen = config.proxy_listen;
