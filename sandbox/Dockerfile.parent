@@ -6,7 +6,7 @@ ARG BASE=ubuntu:25.10
 FROM ${BASE}
 ARG KUBECTL_VERSION=v1.35.0
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates git curl ripgrep patch util-linux \
+ && apt-get install -y --no-install-recommends ca-certificates git curl ripgrep patch util-linux tini \
  && rm -rf /var/lib/apt/lists/* \
  && curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl" \
  && echo "$(curl -fsSL "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl.sha256")  /usr/local/bin/kubectl" | sha256sum -c - \
@@ -20,4 +20,7 @@ ENV GOOSE_DISABLE_KEYRING=1 \
     GOOSE_SANDBOX_SPAWNER=goose-spawner.goose-spawner.svc.cluster.local:8090 \
     GOOSE_SANDBOX_KUBECONFIG=in-cluster
 WORKDIR /workspace
+# Shells opened in the pod leave finished processes behind, and neither `sleep` nor goose
+# collects what is not its own. tini, as the first process, does.
+ENTRYPOINT ["tini", "--"]
 CMD ["sleep", "infinity"]

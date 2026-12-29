@@ -272,6 +272,9 @@ if admin -n goose-parent get deployment goose-parent >/dev/null 2>&1; then
   check "a push goes to the fork where a host has one" "https://git.example.test/bot/repo.git https://github.com/org/repo.git" \
     "$(in_parent 'cd /tmp && rm -rf e2e-fork && git init -q e2e-fork && cd e2e-fork && git checkout -q -b w && export GOOSE_PUSH_FORKS="git.example.test=bot" \
       && git config goose.pushurl https://git.example.test/org/repo.git && a=$(goose-push -n) && git config goose.pushurl https://github.com/org/repo.git && echo "$a $(goose-push -n)"')"
+  # A process whose parent is gone lands on the pod's first process, which must collect it.
+  in_parent '(sleep 1 &) ; true' >/dev/null; sleep 3
+  check "finished processes are collected" 0 "$(in_parent 'grep -l "^State:.Z" /proc/[0-9]*/status 2>/dev/null | wc -l')"
   check "holds no service account token" none "$(in_parent 'ls /var/run/secrets/kubernetes.io/serviceaccount/token 2>/dev/null || echo none')"
   check "cannot reach the Kubernetes API" 000 "$(pcode https://kubernetes.default.svc/version)"
   check "cannot write to the code volume" no "$(in_parent '(touch /code/.e2e 2>/dev/null && echo yes) || echo no')"
