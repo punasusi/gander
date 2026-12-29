@@ -16,6 +16,8 @@
 #   GOOSE_SANDBOX_TAG           image tag to deploy from the registry (default: latest)
 #   GOOSE_SANDBOX_NODE          run everything, sandboxes included, on this node only,
 #                               whatever its taints
+#   GOOSE_SANDBOX_MAX           how many sandboxes may run at once (default: 10). The quota
+#                               allows that many at their full limits.
 #   GOOSE_SANDBOX_CODE_SIZE     make the code volume `goose-code` at this size, such as
 #                               20Gi, if it does not exist; something else fills it
 #   GOOSE_SANDBOX_CODE_HOST_PATH  or make it this folder on GOOSE_SANDBOX_NODE, which
@@ -50,7 +52,10 @@ manifest() {
     -e "s#^    spec:\$#&\n      nodeSelector: {kubernetes.io/hostname: $node}\n      tolerations: [{operator: Exists}]#"
     -e "s#^( *)- \\{name: GOOSE_SPAWNER_IMAGE,.*#&\n\\1- {name: GOOSE_SPAWNER_NODE, value: \"$node\"}#"
   )
-  sed -E -e "s#(name: GOOSE_PUSH_FORKS, value: )\"\"#\\1\"${GOOSE_SANDBOX_PUSH_FORKS:-}\"#" \
+  local most=${GOOSE_SANDBOX_MAX:-10}
+  sed -E -e "s#^(    pods: )\"10\"#\\1\"$most\"#" -e "s#^(    limits\\.cpu: )\"20\"#\\1\"$((most * 2))\"#" \
+    -e "s#^(    limits\\.(memory|ephemeral-storage): )40Gi#\\1$((most * 4))Gi#" \
+    -e "s#(name: GOOSE_PUSH_FORKS, value: )\"\"#\\1\"${GOOSE_SANDBOX_PUSH_FORKS:-}\"#" \
     "${images[@]}" "${placement[@]}" "$1"
 }
 

@@ -193,7 +193,7 @@ fn pod(settings: &Settings, id: &str, router: IpAddr) -> serde_json::Value {
                     "capabilities": {"drop": ["ALL"]},
                 },
                 "resources": {
-                    "requests": {"cpu": "250m", "memory": "512Mi"},
+                    "requests": {"cpu": "250m", "memory": "1Gi"},
                     "limits": {
                         "cpu": settings.cpu,
                         "memory": settings.memory,

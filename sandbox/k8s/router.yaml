@@ -122,7 +122,9 @@ spec:
         - {protocol: TCP, port: 8083}
 ---
 # Caps what all sandboxes together may take from the cluster. Every sandbox pod must
-# state its limits to be admitted, which the launcher does.
+# state its limits to be admitted, which the launcher does. The totals are ten sandboxes
+# at their limits (2 CPUs, 4Gi of memory and of disk each); up.sh scales them to
+# GOOSE_SANDBOX_MAX.
 apiVersion: v1
 kind: ResourceQuota
 metadata:

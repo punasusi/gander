@@ -165,7 +165,7 @@ spec:
         readOnlyRootFilesystem: true
         capabilities: {drop: [ALL]}
       resources:
-        requests: {cpu: 250m, memory: 512Mi}
+        requests: {cpu: 250m, memory: 1Gi}
         limits:
           cpu: "${GOOSE_SANDBOX_CPU:-2}"
           memory: ${GOOSE_SANDBOX_MEMORY:-4Gi}
