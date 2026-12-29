@@ -60,5 +60,10 @@ jobs:
         run: |
           echo "$GITHUB_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
           for image in goose-sandbox-router goose-sandbox-spawner goose-sandbox-claude goose-sandbox goose-parent; do
-            docker push "$registry/$image:$TAG"
+            # The first push of a new package is sometimes refused while ghcr creates it.
+            for attempt in 1 2 3 4; do
+              docker push "$registry/$image:$TAG" && break
+              [ "$attempt" -lt 4 ] || exit 1
+              sleep 15
+            done
           done
