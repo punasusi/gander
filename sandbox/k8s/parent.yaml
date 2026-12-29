@@ -1,6 +1,10 @@
 # A parent goose in the cluster. It runs model-directed commands, so it holds no rights in
 # the cluster at all: it asks the spawner (spawner.yaml) for sandboxes. Use it with:
 #   kubectl -n goose-parent exec -it deploy/goose-parent -- goose
+# or, from a namespace up.sh was told to let in, as an ACP server over HTTP and WebSocket:
+#   http://goose-parent.goose-parent.svc.cluster.local:3284/acp
+# with the header `X-Secret-Key`, whose value is the Secret `goose-serve`. The server is a
+# second container, so a shell in the first stays usable whatever happens to it.
 #
 # The code is on the persistent volume claim `goose-code`, mounted read-only at /code.
 # Something outside this deployment owns that volume and may fetch new commits into it at
@@ -33,7 +37,7 @@ spec:
         - name: goose
           image: goose-parent:latest
           imagePullPolicy: IfNotPresent
-          env:
+          env: &env
             - {name: HOME, value: /home/goose}
             - {name: GOOSE_PROVIDER, value: anthropic}
             - {name: GOOSE_MODEL, value: claude-sonnet-4-6}
@@ -47,18 +51,41 @@ spec:
             - {name: GIT_CONFIG_COUNT, value: "1"}
             - {name: GIT_CONFIG_KEY_0, value: safe.directory}
             - {name: GIT_CONFIG_VALUE_0, value: "*"}
-          securityContext:
+          securityContext: &locked
             allowPrivilegeEscalation: false
             capabilities: {drop: [ALL]}
-          resources:
+          resources: &resources
             requests: {cpu: 250m, memory: 512Mi}
             limits: {cpu: "2", memory: 4Gi, ephemeral-storage: 8Gi}
-          volumeMounts:
+          volumeMounts: &mounts
             - {name: code, mountPath: /code, readOnly: true}
             - {name: workspace, mountPath: /workspace}
             - {name: home, mountPath: /home/goose}
+        - name: serve
+          image: goose-parent:latest
+          imagePullPolicy: IfNotPresent
+          command: [goose, serve, --host, 0.0.0.0, --port, "3284"]
+          env: *env
+          envFrom:
+            - secretRef: {name: goose-serve}
+          ports: [{containerPort: 3284}]
+          readinessProbe:
+            httpGet: {path: /health, port: 3284}
+            periodSeconds: 5
+          securityContext: *locked
+          resources: *resources
+          volumeMounts: *mounts
       volumes:
         - name: code
           persistentVolumeClaim: {claimName: goose-code, readOnly: true}
         - {name: workspace, emptyDir: {sizeLimit: 5Gi}}
         - {name: home, emptyDir: {sizeLimit: 2Gi}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: goose-parent
+  namespace: goose-parent
+spec:
+  selector: {app: goose-parent}
+  ports: [{port: 3284, targetPort: 3284}]

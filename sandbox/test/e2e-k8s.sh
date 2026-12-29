@@ -267,6 +267,8 @@ if admin -n goose-parent get deployment goose-parent >/dev/null 2>&1; then
   check "reaches the router's listener for the parent" 200 "$(pcode '$GOOSE_ROUTER_URL/ca.pem')"
   check "a sandbox's route does not answer there" 403 "$(pcode -X POST '$GOOSE_ROUTER_URL/anthropic/v1/messages')"
   check "pushing where no route allows is refused" 1 "$(in_parent 'cd /tmp && rm -rf e2e-push && git init -q e2e-push && cd e2e-push && git -c user.name=e -c user.email=e@x commit -q --allow-empty -m x && GOOSE_PUSH_URL=https://github.com/octocat/Spoon-Knife.git goose-push e2e 2>&1 | grep -c "error: 403"')"
+  check "its ACP server is up" ok "$(in_parent 'curl -s -m 5 http://127.0.0.1:3284/health')"
+  check "and wants its key" 401 "$(pcode -X POST http://127.0.0.1:3284/acp)"
   check "holds no service account token" none "$(in_parent 'ls /var/run/secrets/kubernetes.io/serviceaccount/token 2>/dev/null || echo none')"
   check "cannot reach the Kubernetes API" 000 "$(pcode https://kubernetes.default.svc/version)"
   check "cannot write to the code volume" no "$(in_parent '(touch /code/.e2e 2>/dev/null && echo yes) || echo no')"

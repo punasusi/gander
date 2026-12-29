@@ -568,3 +568,113 @@ async fn the_parent_may_push_where_a_sandbox_may_not() {
     let elsewhere = "https://example.test/anything";
     assert_eq!(parent.get(elsewhere).send().await.unwrap().status(), 403);
 }
+
+/// A stand-in for GitHub's API for apps: says where the app is installed and hands out
+/// tokens, counting them, and records what was asked.
+#[derive(Clone, Default)]
+struct FakeGithub {
+    tokens: Arc<Mutex<Vec<serde_json::Value>>>,
+}
+
+async fn fake_github(State(github): State<FakeGithub>, request: Request) -> Response {
+    let signed = request
+        .headers()
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("Bearer ") && value.matches('.').count() == 2);
+    let path = request.uri().path().to_string();
+    let body = axum::body::to_bytes(request.into_body(), 4096)
+        .await
+        .unwrap();
+    let answer = match path.as_str() {
+        _ if !signed => return Response::builder().status(401).body(Body::empty()).unwrap(),
+        "/repos/org/repo/installation" => serde_json::json!({"id": 7}),
+        "/app/installations/7/access_tokens" => {
+            let mut tokens = github.tokens.lock().unwrap();
+            tokens.push(serde_json::from_slice(&body).unwrap());
+            serde_json::json!({"token": format!("app-token-{}", tokens.len())})
+        }
+        _ => return Response::builder().status(404).body(Body::empty()).unwrap(),
+    };
+    Response::builder()
+        .header("content-type", "application/json")
+        .body(Body::from(answer.to_string()))
+        .unwrap()
+}
+
+/// A private key as GitHub hands one out (`traditional`), or as newer tools write it.
+fn rsa_key(name: &str, traditional: bool) -> std::path::PathBuf {
+    let path = secret_file(name, "");
+    let mut command = std::process::Command::new("openssl");
+    command.args(["genrsa", "-out"]).arg(&path);
+    if traditional {
+        command.arg("-traditional");
+    }
+    assert!(command.arg("2048").output().unwrap().status.success());
+    path
+}
+
+async fn router_as_app(key: &Path, github: FakeGithub) -> String {
+    let upstream = serve(axum::Router::new().fallback(upstream)).await;
+    let api = serve(axum::Router::new().fallback(fake_github).with_state(github)).await;
+    let config: Config = toml::from_str(&format!(
+        r#"
+        listen = "127.0.0.1:0"
+        [[route]]
+        name = "push"
+        prefix = "/git"
+        upstream = "http://{upstream}"
+        allow = [{{ methods = ["POST"], path_prefix = "/org/repo.git/git-receive-pack" }}]
+        inject = [{{ header = "authorization", basic_user = "x-access-token", github_app = {{ id = "42", key_file = "{}", repository = "org/repo", api = "http://{api}" }} }}]
+        "#,
+        key.display()
+    ))
+    .unwrap();
+    let address = serve(app(super::router(config).unwrap(), Audience::Sandbox)).await;
+    format!("http://{address}")
+}
+
+#[tokio::test]
+async fn pushes_with_a_token_got_as_a_github_app_and_keeps_it() {
+    for (name, traditional) in [("app-old", true), ("app-new", false)] {
+        let github = FakeGithub::default();
+        let router = router_as_app(&rsa_key(name, traditional), github.clone()).await;
+        for _ in 0..2 {
+            let seen: serde_json::Value = client()
+                .post(format!("{router}/git/org/repo.git/git-receive-pack"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            // "x-access-token:app-token-1": the second push uses the token of the first.
+            assert_eq!(
+                seen["headers"]["authorization"],
+                "Basic eC1hY2Nlc3MtdG9rZW46YXBwLXRva2VuLTE="
+            );
+        }
+        let asked = github.tokens.lock().unwrap();
+        assert_eq!(asked.len(), 1);
+        // The token is asked for this repository alone, and for its contents only.
+        assert_eq!(asked[0]["repositories"], serde_json::json!(["repo"]));
+        assert_eq!(
+            asked[0]["permissions"],
+            serde_json::json!({"contents": "write"})
+        );
+    }
+}
+
+#[tokio::test]
+async fn sends_nothing_upstream_when_the_app_key_is_no_key() {
+    let key = secret_file("app-bad", "not a key");
+    let github = FakeGithub::default();
+    let router = router_as_app(&key, github.clone()).await;
+    let response = client()
+        .post(format!("{router}/git/org/repo.git/git-receive-pack"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 502);
+    assert!(github.tokens.lock().unwrap().is_empty());
+}

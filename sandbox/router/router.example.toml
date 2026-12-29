@@ -55,6 +55,11 @@ proxy_listen = "0.0.0.0:8083"
 # nothing in the cluster but the router holds it. The router sees which repository a
 # push is for, not which branch: keep the token's permissions narrow and protect the
 # branches that matter on GitHub.
+#
+# In place of a token in a file, the router can act as a GitHub App installed on the
+# repository: it then gets itself a token for that one repository, for an hour at a
+# time, and only the app's private key is kept:
+#   inject = [{ header = "authorization", basic_user = "x-access-token", github_app = { id = "APP-ID", key_file = "/secrets/github-app-key", repository = "OWNER/REPO" } }]
 # [[route]]
 # name = "github-push"
 # for = "parent"

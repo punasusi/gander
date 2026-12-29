@@ -15,6 +15,9 @@
 //! is for sandboxes unless it says it is for the parent, so what the parent may do, such
 //! as push a branch, is never open to a sandbox, and the other way round.
 //!
+//! A route's credential is a secret read from a file, or a token the router gets for
+//! itself as a GitHub App: short-lived, and good for one repository only.
+//!
 //! A sandbox is known by the address it calls from, which is its pod's. A route may limit
 //! how many requests one sandbox, and all of them together, may send through it.
 
@@ -188,6 +191,121 @@ struct Inject {
     /// Sends the secret as the password of HTTP Basic authentication for this user, as
     /// git over HTTPS wants it, and not as it is.
     basic_user: Option<String>,
+    /// The secret is a token the router gets as this GitHub App, in place of `file`.
+    github_app: Option<GithubApp>,
+}
+
+/// A GitHub App the router acts as. The token it gets is limited to one repository and
+/// to reading and writing its contents, whatever else the app is installed on, and is
+/// replaced before its hour is over.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GithubApp {
+    /// The app's id, which is no secret.
+    id: String,
+    /// File holding the app's private key, as GitHub gives it.
+    key_file: String,
+    /// `owner/name`. The app must be installed on it.
+    repository: String,
+    #[serde(default = "github_api")]
+    api: String,
+}
+
+fn github_api() -> String {
+    "https://api.github.com".to_string()
+}
+
+/// GitHub's tokens last an hour.
+const TOKEN_KEPT: Duration = Duration::from_secs(50 * 60);
+
+impl GithubApp {
+    /// The signed statement that the router is the app, as GitHub wants it.
+    fn assertion(&self) -> Result<String, String> {
+        use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+        use base64::Engine;
+        let pem = std::fs::read_to_string(&self.key_file).map_err(|error| error.to_string())?;
+        let encoded: String = pem
+            .lines()
+            .filter(|line| !line.starts_with("-----"))
+            .collect();
+        let der = STANDARD
+            .decode(encoded.trim())
+            .map_err(|_| "the key is not PEM".to_string())?;
+        let key = ring::signature::RsaKeyPair::from_pkcs8(&der)
+            .or_else(|_| ring::signature::RsaKeyPair::from_der(&der))
+            .map_err(|_| "the key is not an RSA private key".to_string())?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|error| error.to_string())?
+            .as_secs();
+        let claims = serde_json::json!({"iss": self.id, "iat": now - 30, "exp": now + 300});
+        let unsigned = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256","typ":"JWT"}"#),
+            URL_SAFE_NO_PAD.encode(claims.to_string())
+        );
+        let mut signature = vec![0; key.public().modulus_len()];
+        key.sign(
+            &ring::signature::RSA_PKCS1_SHA256,
+            &ring::rand::SystemRandom::new(),
+            unsigned.as_bytes(),
+            &mut signature,
+        )
+        .map_err(|_| "signing failed".to_string())?;
+        Ok(format!("{unsigned}.{}", URL_SAFE_NO_PAD.encode(signature)))
+    }
+
+    async fn token(&self, client: &reqwest::Client) -> Result<String, String> {
+        let assertion = self.assertion()?;
+        let api = self.api.trim_end_matches('/');
+        let name = self
+            .repository
+            .split_once('/')
+            .map(|(_, name)| name)
+            .ok_or("repository must be owner/name")?;
+        let ask = |request: reqwest::RequestBuilder| {
+            request
+                .bearer_auth(&assertion)
+                .header("accept", "application/vnd.github+json")
+                .header("user-agent", "goose-sandbox-router")
+        };
+        let answer = |what: &'static str, response: reqwest::Result<reqwest::Response>| async move {
+            let response = response.map_err(|error| error.without_url().to_string())?;
+            let status = response.status();
+            if !status.is_success() {
+                return Err(format!("GitHub answered {status} for the {what}"));
+            }
+            response
+                .json::<serde_json::Value>()
+                .await
+                .map_err(|error| error.without_url().to_string())
+        };
+        let installation = answer(
+            "installation",
+            ask(client.get(format!("{api}/repos/{}/installation", self.repository)))
+                .send()
+                .await,
+        )
+        .await?;
+        let installation = installation["id"].as_u64().ok_or("no installation id")?;
+        let granted = answer(
+            "token",
+            ask(client.post(format!(
+                "{api}/app/installations/{installation}/access_tokens"
+            )))
+            .json(&serde_json::json!({
+                "repositories": [name],
+                "permissions": {"contents": "write"},
+            }))
+            .send()
+            .await,
+        )
+        .await?;
+        granted["token"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| "no token in GitHub's answer".to_string())
+    }
 }
 
 /// Never forwarded from the sandbox: credentials it has no business choosing, and headers
@@ -213,6 +331,8 @@ struct Router {
     client: reqwest::Client,
     authority: Authority,
     usage: Mutex<Usage>,
+    /// Tokens got as a GitHub App, by app and repository, with when each was got.
+    app_tokens: tokio::sync::Mutex<HashMap<String, (String, Instant)>>,
 }
 
 enum Refusal {
@@ -280,12 +400,15 @@ impl Route {
 }
 
 impl Inject {
-    fn value(&self) -> Option<HeaderValue> {
-        let secret = match (&self.file, &self.env) {
-            (Some(file), _) => std::fs::read_to_string(file).ok()?,
-            (None, Some(env)) => std::env::var(env).ok()?,
-            (None, None) => return None,
-        };
+    fn secret(&self) -> Option<String> {
+        match (&self.file, &self.env) {
+            (Some(file), _) => std::fs::read_to_string(file).ok(),
+            (None, Some(env)) => std::env::var(env).ok(),
+            (None, None) => None,
+        }
+    }
+
+    fn value(&self, secret: &str) -> Option<HeaderValue> {
         let secret = secret.trim();
         if secret.is_empty() {
             return None;
@@ -306,6 +429,33 @@ impl Inject {
 }
 
 impl Router {
+    async fn secret(&self, inject: &Inject) -> Option<String> {
+        let Some(app) = &inject.github_app else {
+            return inject.secret();
+        };
+        let key = format!("{} {}", app.id, app.repository);
+        // Held while a token is fetched, so requests arriving together fetch one.
+        let mut tokens = self.app_tokens.lock().await;
+        if let Some((token, since)) = tokens.get(&key) {
+            if since.elapsed() < TOKEN_KEPT {
+                return Some(token.clone());
+            }
+        }
+        match app.token(&self.client).await {
+            Ok(token) => {
+                tokens.insert(key, (token.clone(), Instant::now()));
+                Some(token)
+            }
+            Err(error) => {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"github_app": app.id, "repository": app.repository, "error": error})
+                );
+                None
+            }
+        }
+    }
+
     /// A request that names its route by path prefix.
     async fn by_path(
         &self,
@@ -395,8 +545,10 @@ impl Router {
         for inject in &route.inject {
             let name = HeaderName::try_from(inject.header.as_str())
                 .map_err(|_| Refusal::Secret(route.name.clone()))?;
-            let value = inject
-                .value()
+            let value = self
+                .secret(inject)
+                .await
+                .and_then(|secret| inject.value(&secret))
                 .ok_or_else(|| Refusal::Secret(route.name.clone()))?;
             headers.insert(name, value);
         }
@@ -529,8 +681,24 @@ impl Config {
                 }
             }
             for inject in &route.inject {
-                if inject.file.is_none() && inject.env.is_none() {
-                    return Err(format!("route '{}': inject needs file or env", route.name));
+                let sources = [
+                    inject.file.is_some(),
+                    inject.env.is_some(),
+                    inject.github_app.is_some(),
+                ];
+                if sources.iter().filter(|given| **given).count() != 1 {
+                    return Err(format!(
+                        "route '{}': inject needs one of file, env or github_app",
+                        route.name
+                    ));
+                }
+                if let Some(app) = &inject.github_app {
+                    if !app.repository.contains('/') {
+                        return Err(format!(
+                            "route '{}': github_app repository must be owner/name",
+                            route.name
+                        ));
+                    }
                 }
                 if HeaderName::try_from(inject.header.as_str()).is_err() {
                     return Err(format!(
@@ -574,6 +742,7 @@ fn router(config: Config) -> Result<Arc<Router>, Box<dyn std::error::Error>> {
         client,
         authority,
         usage: Mutex::default(),
+        app_tokens: tokio::sync::Mutex::default(),
     }))
 }
 

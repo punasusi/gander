@@ -15,6 +15,14 @@
 #                               whatever its taints
 #   GOOSE_SANDBOX_CODE_SIZE     make the code volume `goose-code` at this size, such as
 #                               20Gi, if it does not exist; something else fills it
+#   GOOSE_SANDBOX_CODE_HOST_PATH  or make it this folder on GOOSE_SANDBOX_NODE, which
+#                               another namespace can then be given too:
+#   GOOSE_SANDBOX_CODE_WRITER_NAMESPACE  gets a claim `goose-code` on the same folder, for
+#                               whatever keeps the code up to date; it must run on that node
+#   GOOSE_SANDBOX_CLIENT_NAMESPACE  may call the parent's ACP server, and gets a copy of
+#                               its key as the Secret `goose-serve`
+#   GOOSE_SANDBOX_CLIENT_SERVICE_ACCOUNT  in that namespace, may also open a shell in the
+#                               parent pod (kubectl exec)
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 config=${GOOSE_SANDBOX_CONFIG_DIR:-$HOME/.config/goose-sandbox}
@@ -77,6 +85,50 @@ if [ ! -s "$config/secrets/router-authority-key" ]; then
 fi
 k -n goose-router create secret generic goose-router-secrets --from-file="$config/secrets" \
   --dry-run=client -o yaml | k apply -f - >/dev/null
+
+# The key callers of the parent's ACP server must show. The parent pod holds it too, as
+# it must; it opens nothing but that server.
+[ -s "$config/serve-key" ] || (umask 077 && openssl rand -hex 32 >"$config/serve-key")
+serve_secret() {
+  k -n "$1" create secret generic goose-serve \
+    --from-literal=GOOSE_SERVER__SECRET_KEY="$(cat "$config/serve-key")" \
+    --dry-run=client -o yaml | k apply -f - >/dev/null
+}
+serve_secret goose-parent
+client=${GOOSE_SANDBOX_CLIENT_NAMESPACE:-}
+if [ -n "$client" ]; then
+  serve_secret "$client"
+  k apply -f - >/dev/null <<POLICY
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: parent-ingress-clients, namespace: goose-parent}
+spec:
+  podSelector: {matchLabels: {app: goose-parent}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: $client}}
+      ports: [{protocol: TCP, port: 3284}]
+POLICY
+  if [ -n "${GOOSE_SANDBOX_CLIENT_SERVICE_ACCOUNT:-}" ]; then
+    k apply -f - >/dev/null <<ROLE
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: parent-shell, namespace: goose-parent}
+rules:
+  - {apiGroups: [""], resources: [pods], verbs: [get, list]}
+  - {apiGroups: [apps], resources: [deployments], verbs: [get]}
+  - {apiGroups: [""], resources: [pods/exec], verbs: [create, get]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: parent-shell, namespace: goose-parent}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: parent-shell}
+subjects:
+  - {kind: ServiceAccount, name: $GOOSE_SANDBOX_CLIENT_SERVICE_ACCOUNT, namespace: $client}
+ROLE
+  fi
+fi
 if [ -n "${GOOSE_SANDBOX_K3D_CLUSTER:-}" ] &&
   { [ -n "$registry" ] || docker image inspect goose-parent:latest >/dev/null 2>&1; }; then
   # On k3d the code volume is a stand-in, and the model gateway is on the host.
@@ -99,6 +151,42 @@ if [ -n "${GOOSE_SANDBOX_K3D_CLUSTER:-}" ] &&
 elif [ -n "$registry" ]; then
   # Elsewhere the claim `goose-code` must exist, or is made here empty.
   k apply -f "$here/parent-netpol.yaml" >/dev/null
+  code_path=${GOOSE_SANDBOX_CODE_HOST_PATH:-}
+  # One folder on one node, claimed from a namespace: `code_claim <namespace> <volume>`.
+  code_claim() {
+    k apply -f - >/dev/null <<PV
+apiVersion: v1
+kind: PersistentVolume
+metadata: {name: $2}
+spec:
+  capacity: {storage: 1Gi}
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  claimRef: {namespace: $1, name: goose-code}
+  hostPath: {path: $code_path, type: DirectoryOrCreate}
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - {key: kubernetes.io/hostname, operator: In, values: [$node]}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: goose-code, namespace: $1}
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: ""
+  volumeName: $2
+  resources: {requests: {storage: 1Gi}}
+PV
+  }
+  if [ -n "$code_path" ]; then
+    [ -n "$node" ] || { echo "GOOSE_SANDBOX_CODE_HOST_PATH needs GOOSE_SANDBOX_NODE" >&2; exit 1; }
+    code_claim goose-parent goose-code
+    [ -z "${GOOSE_SANDBOX_CODE_WRITER_NAMESPACE:-}" ] ||
+      code_claim "$GOOSE_SANDBOX_CODE_WRITER_NAMESPACE" "goose-code-$GOOSE_SANDBOX_CODE_WRITER_NAMESPACE"
+  fi
   if [ -n "${GOOSE_SANDBOX_CODE_SIZE:-}" ] && ! k -n goose-parent get pvc goose-code >/dev/null 2>&1; then
     k apply -f - >/dev/null <<PVC
 apiVersion: v1

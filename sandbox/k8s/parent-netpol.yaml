@@ -34,3 +34,14 @@ spec:
       ports:
         - {protocol: TCP, port: 8082}
         - {protocol: TCP, port: 8083}
+---
+# Nothing may call the parent. up.sh adds a rule for the one namespace it is told to let
+# in to the ACP server (GOOSE_SANDBOX_CLIENT_NAMESPACE).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: parent-ingress
+  namespace: goose-parent
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
