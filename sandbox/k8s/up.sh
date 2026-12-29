@@ -16,6 +16,10 @@
 #   GOOSE_SANDBOX_TAG           image tag to deploy from the registry (default: latest)
 #   GOOSE_SANDBOX_NODE          run everything, sandboxes included, on this node only,
 #                               whatever its taints
+#   GOOSE_SANDBOX_FORCE         1: deploy although work is going on. A deploy restarts the
+#                               router and spawner, and the parent when its image or
+#                               settings change, which ends running tasks and empties
+#                               the parent's /workspace.
 #   GOOSE_SANDBOX_MAX           how many sandboxes may run at once (default: 10). The quota
 #                               allows that many at their full limits.
 #   GOOSE_SANDBOX_CODE_SIZE     make the code volume `goose-code` at this size, such as
@@ -39,6 +43,26 @@ k() { kubectl --kubeconfig "$kubeconfig" --context "$context" "$@"; }
 
 [ -f "$config/router.toml" ] || { echo "missing $config/router.toml" >&2; exit 1; }
 
+# Work that a deploy would cut short: sandboxes, model calls by the parent in the last
+# five minutes (a session on its ACP server shows as nothing else), and working copies
+# changed in the last half hour.
+if [ "${GOOSE_SANDBOX_FORCE:-}" != 1 ] && k -n goose-parent get deployment goose-parent >/dev/null 2>&1; then
+  busy=()
+  sandboxes=$(k -n goose-sandbox get pods --field-selector=status.phase=Running --no-headers 2>/dev/null | wc -l)
+  [ "$sandboxes" -eq 0 ] || busy+=("$sandboxes sandbox(es) running")
+  calls=$(k -n goose-router logs deployment/goose-router --since=5m 2>/dev/null | grep -c '"route":"gateway"' || true)
+  [ "$calls" -eq 0 ] || busy+=("$calls model call(s) by the parent in the last five minutes")
+  recent=$(k -n goose-parent exec deployment/goose-parent -c goose -- \
+    find /workspace -mindepth 1 -maxdepth 1 -mmin -30 2>/dev/null | tr '\n' ' ' || true)
+  [ -z "$recent" ] || busy+=("working copies changed in the last half hour: $recent")
+  if [ "${#busy[@]}" -gt 0 ]; then
+    echo "The parent goose looks busy; deploying now would end that work:" >&2
+    printf '  %s\n' "${busy[@]}" >&2
+    echo "Wait, or set GOOSE_SANDBOX_FORCE=1." >&2
+    exit 1
+  fi
+fi
+
 registry=${GOOSE_SANDBOX_REGISTRY:-}
 tag=${GOOSE_SANDBOX_TAG:-latest}
 node=${GOOSE_SANDBOX_NODE:-}
@@ -54,7 +78,8 @@ manifest() {
   )
   local most=${GOOSE_SANDBOX_MAX:-10}
   sed -E -e "s#^(    pods: )\"10\"#\\1\"$most\"#" -e "s#^(    limits\\.cpu: )\"20\"#\\1\"$((most * 2))\"#" \
-    -e "s#^(    limits\\.(memory|ephemeral-storage): )40Gi#\\1$((most * 4))Gi#" \
+    -e "s#^(    limits\\.memory: )40Gi#\\1$((most * 4))Gi#" \
+    -e "s#^(    limits\\.ephemeral-storage: )80Gi#\\1$((most * 8))Gi#" \
     -e "s#(name: GOOSE_PUSH_FORKS, value: )\"\"#\\1\"${GOOSE_SANDBOX_PUSH_FORKS:-}\"#" \
     "${images[@]}" "${placement[@]}" "$1"
 }

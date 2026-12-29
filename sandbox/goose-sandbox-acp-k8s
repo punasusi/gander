@@ -117,6 +117,14 @@ if [ -n "${GOOSE_SANDBOX_NODE:-}" ]; then
   tolerations: [{operator: Exists}]"
 fi
 
+# A sandbox reserves 1Gi of memory, or all it is allowed where that is less.
+memory=${GOOSE_SANDBOX_MEMORY:-4Gi}
+reserved=1Gi
+case $memory in
+  *Mi) [ "${memory%Mi}" -ge 1024 ] || reserved=$memory ;;
+  *Ki | *M | *K | *k) reserved=$memory ;;
+esac
+
 k create -f - >/dev/null <<POD
 apiVersion: v1
 kind: Pod
@@ -165,18 +173,18 @@ spec:
         readOnlyRootFilesystem: true
         capabilities: {drop: [ALL]}
       resources:
-        requests: {cpu: 250m, memory: 1Gi}
+        requests: {cpu: 250m, memory: $reserved}
         limits:
           cpu: "${GOOSE_SANDBOX_CPU:-2}"
-          memory: ${GOOSE_SANDBOX_MEMORY:-4Gi}
-          ephemeral-storage: 4Gi
+          memory: $memory
+          ephemeral-storage: 8Gi
       volumeMounts:
         - {name: workspace, mountPath: /workspace}
         - {name: home, mountPath: /home/goose}
         - {name: tmp, mountPath: /tmp}
   volumes:
     - {name: workspace, emptyDir: {sizeLimit: ${GOOSE_SANDBOX_WORKSPACE_SIZE:-2Gi}}}
-    - {name: home, emptyDir: {sizeLimit: 1Gi}}
+    - {name: home, emptyDir: {sizeLimit: 4Gi}}
     - {name: tmp, emptyDir: {sizeLimit: 1Gi}}
 POD
 k wait --for=condition=Ready "pod/$name" --timeout=180s >/dev/null
