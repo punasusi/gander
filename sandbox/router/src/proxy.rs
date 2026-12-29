@@ -150,8 +150,11 @@ async fn connection(
             "CONNECT",
             target,
             None,
-            StatusCode::FORBIDDEN,
-            Some("no route for this host".to_string()),
+            crate::Outcome {
+                status: StatusCode::FORBIDDEN,
+                refused: Some("no route for this host".to_string()),
+                called: None,
+            },
         );
         stream
             .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")

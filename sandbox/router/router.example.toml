@@ -115,3 +115,15 @@ inject = [
     { header = "ocp-apim-subscription-key", file = "/secrets/gateway-subscription-key" },
     { header = "user", file = "/secrets/gateway-user" },
 ]
+
+# An MCP server the parent may use without holding its token: the parent's client (or
+# an extension in its configuration) is pointed at <GOOSE_ROUTER_URL>/tools. Sandboxes
+# cannot reach it. The log names each call's method and tool, never its arguments.
+# [[route]]
+# name = "tools"
+# for = "parent"
+# prefix = "/tools"
+# upstream = "http://MCP-HOST:PORT/mcp"
+# allow = [{ methods = ["POST", "GET", "DELETE"], path_prefix = "/" }]
+# inject = [{ header = "authorization", value_prefix = "Bearer ", file = "/secrets/tools-token" }]
+# log_jsonrpc_calls = true

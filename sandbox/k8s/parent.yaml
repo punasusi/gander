@@ -20,6 +20,8 @@ metadata:
   namespace: goose-parent
 spec:
   replicas: 1
+  # One parent at a time: its working copies may be on a volume only one pod can hold.
+  strategy: {type: Recreate}
   selector:
     matchLabels: {app: goose-parent}
   template:
