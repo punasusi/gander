@@ -10,6 +10,8 @@
 # The cluster is always named explicitly; the default kubectl context is never used.
 #   GOOSE_SANDBOX_CONFIG_DIR    default ~/.config/goose-sandbox (kubeconfig, launcher.kubeconfig)
 #   GOOSE_SANDBOX_KUBE_CONTEXT  default k3d-goose-sandbox
+#   GOOSE_SANDBOX_IMAGE, GOOSE_SANDBOX_NODE  as the launcher takes them: the sandbox image
+#                               where it is not a local one, and the node to run on
 set -uo pipefail
 
 slow=false live=false
@@ -246,6 +248,7 @@ if $live; then
     GOOSE_SUBAGENT_PROVIDER=sandbox-acp GOOSE_SUBAGENT_MODEL=default \
     GOOSE_SANDBOX_BACKEND=k8s GOOSE_SANDBOX_KUBECONFIG="$GOOSE_SANDBOX_KUBECONFIG" \
     GOOSE_SANDBOX_KUBE_CONTEXT="$context" GOOSE_SANDBOX_STATE_DIR="$scratch/live" \
+    GOOSE_SANDBOX_NODE="${GOOSE_SANDBOX_NODE:-}" GOOSE_SANDBOX_IMAGE="${GOOSE_SANDBOX_IMAGE:-}" \
     timeout 400 "$goose" run --no-session -t "Delegate fixing calc.py to a subagent." 2>&1)
   check "subagent completed" 1 "$(printf '%s' "$out" | grep -c 'Subagent .* completed$')"
   patch=$(printf '%s' "$out" | grep -o 'git apply [^` ]*changes.patch' | head -1 | cut -d' ' -f3)

@@ -51,8 +51,12 @@ if [ -z "$registry" ]; then
   docker build -q -t goose-sandbox-spawner:latest -f "$here/../Dockerfile.spawner" "$build" >/dev/null
   new_authority_key() { "$here/../router/target/release/goose-sandbox-router" --new-authority-key; }
 else
+  # A stale login for the registry gets a public image refused, so this is tried again
+  # without one.
   new_authority_key() {
-    docker run --rm --entrypoint goose-sandbox-router "$registry/goose-sandbox-router:$tag" --new-authority-key
+    local image="$registry/goose-sandbox-router:$tag"
+    docker run --rm --entrypoint goose-sandbox-router "$image" --new-authority-key 2>/dev/null ||
+      DOCKER_CONFIG=$(mktemp -d) docker run --rm --entrypoint goose-sandbox-router "$image" --new-authority-key
   }
 fi
 
