@@ -79,7 +79,7 @@ manifest() {
   local most=${GOOSE_SANDBOX_MAX:-10}
   sed -E -e "s#^(    pods: )\"10\"#\\1\"$most\"#" -e "s#^(    limits\\.cpu: )\"20\"#\\1\"$((most * 2))\"#" \
     -e "s#^(    limits\\.memory: )40Gi#\\1$((most * 4))Gi#" \
-    -e "s#^(    limits\\.ephemeral-storage: )80Gi#\\1$((most * 8))Gi#" \
+    -e "s#^(    limits\\.ephemeral-storage: )120Gi#\\1$((most * 12))Gi#" \
     -e "s#(name: GOOSE_PUSH_FORKS, value: )\"\"#\\1\"${GOOSE_SANDBOX_PUSH_FORKS:-}\"#" \
     "${images[@]}" "${placement[@]}" "$1"
 }

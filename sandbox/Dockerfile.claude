@@ -1,12 +1,14 @@
 # Sandbox image that runs Claude Code as the agent, behind the claude-agent-acp adapter.
 # Holds no credentials: the router replaces the placeholder token on the way out.
 FROM node:22-slim
-ARG GO_VERSION=1.27.5
+ARG GO_VERSION=1.26.12
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates git curl ripgrep patch python3 make gcc libc6-dev \
  && rm -rf /var/lib/apt/lists/*
 # Go, so an agent can build and test what it changes. Modules come through the router
-# (see the Go routes in router.example.toml); a newer toolchain a module asks for does too.
+# (see the Go routes in router.example.toml). Not the newest release on purpose: `go`
+# fetches a newer one itself, the same way, for a module whose go.mod asks for it, but
+# never an older one, and code is not always ready for the newest.
 RUN curl -fsSLo /tmp/go.tgz "https://dl.google.com/go/go${GO_VERSION}.linux-amd64.tar.gz" \
  && echo "$(curl -fsSL "https://dl.google.com/go/go${GO_VERSION}.linux-amd64.tar.gz.sha256")  /tmp/go.tgz" | sha256sum -c - \
  && tar -C /usr/local -xzf /tmp/go.tgz && rm /tmp/go.tgz
