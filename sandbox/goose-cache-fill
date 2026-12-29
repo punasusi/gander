@@ -32,7 +32,10 @@ find "$code" -maxdepth 4 -name go.sum -not -path '*/node_modules/*' -not -path '
     find /workspace -mindepth 1 -maxdepth 1 -exec rm -rf {} +
     [ ! -d "$HOME/go/pkg/mod" ] || chmod -R u+w "$HOME/go/pkg/mod"
     rm -rf "$HOME/go/pkg/mod" "$HOME/.cache/go-build"
-    tar -C "$code/$top" --exclude=.git -cf - . | tar -C /workspace -xf -
+    # Its contents, not the folder itself: /workspace is a mount whose own times and
+    # mode are not this user's to set.
+    (cd "$code/$top" && find . -mindepth 1 -maxdepth 1 -not -name .git -print0 | tar --null -T - -cf -) |
+      tar -C /workspace -xf -
     (
       cd "/workspace$inside"
       go mod download && go build ./... && go vet ./... >/dev/null 2>&1 || true

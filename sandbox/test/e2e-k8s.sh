@@ -122,6 +122,7 @@ if start_sandbox iso; then
   check "but not its configuration" 0 "$(in_sandbox iso 'grep -rc not-for-agents /workspace/.git/config; true' | head -1)"
   check "but for those named as exceptions" library "$(in_sandbox iso 'cat /workspace/deps/lib.txt')"
   check "has Go to build and test with" go "$(in_sandbox iso 'go version 2>/dev/null | cut -d" " -f1')"
+  check "and Rust" cargo "$(in_sandbox iso 'cargo --version 2>/dev/null | cut -d" " -f1')"
   check "runs as an ordinary user" 1000 "$(in_sandbox iso 'id -u')"
   check "no internet" 000 "$(code https://1.1.1.1)"
   check "no DNS" none "$(in_sandbox iso 'getent hosts example.com || echo none' | tail -1)"
