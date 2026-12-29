@@ -62,6 +62,8 @@ printf 'def add(a, b):\n    return a - b\n' >"$workspace/calc.py"
 printf 'ignored.txt\nsecret.env\ndeps/\n' >"$workspace/.gitignore"
 printf 'TOKEN=not-for-agents\n' >"$workspace/secret.env"
 mkdir -p "$workspace/deps" && printf 'library\n' >"$workspace/deps/lib.txt"
+printf 'old\n' >"$workspace/old.txt"; printf 'moves\n' >"$workspace/move.txt"
+printf '#!/bin/sh\n' >"$workspace/run.sh"
 # A repository whose own configuration holds a credential, as a remote URL may.
 (cd "$workspace" && git init -q -b main && git add -A \
   && git -c user.name=e2e -c user.email=e2e@localhost commit -qm first \
@@ -138,6 +140,14 @@ if start_sandbox iso; then
 
   echo "patch"
   in_sandbox iso 'printf "def add(a, b):\n    return a + b\n" > /workspace/calc.py; echo note > /workspace/NOTES.md; echo junk > /workspace/ignored.txt' >/dev/null
+  # Changes that are easy to lose on the way back: odd names, a deletion, a rename, an
+  # executable bit, a symlink and binary content.
+  in_sandbox iso 'cd /workspace && printf spaced > "with space.txt" && printf named > "ünï.txt" && rm old.txt \
+    && mv move.txt moved.txt && chmod +x run.sh && ln -s calc.py link && head -c 2048 /dev/urandom > blob.bin' >/dev/null
+  # shellcheck disable=SC2016
+  listing='for f in "with space.txt" "ünï.txt" moved.txt run.sh link blob.bin calc.py NOTES.md; do
+    if [ -L "$f" ]; then echo "$f -> $(readlink "$f")"
+    else echo "$f $([ -x "$f" ] && echo x) $(sha256sum <"$f")"; fi; done; ls old.txt move.txt 2>/dev/null | wc -l'
   patch=$("$launcher" --collect "$GOOSE_SANDBOX_STATE_DIR/iso")
   check "collect reports a patch while the sandbox runs" "$GOOSE_SANDBOX_STATE_DIR/iso/changes.patch" "$patch"
   check "patch has the edit" 1 "$(grep -c '^+    return a + b' "$patch" 2>/dev/null)"
@@ -145,6 +155,8 @@ if start_sandbox iso; then
   check "patch leaves out ignored files" 0 "$(grep -c 'ignored.txt' "$patch" 2>/dev/null)"
   check "patch applies to the original" applies "$(cd "$workspace" && git init -q 2>/dev/null; git apply --check "$patch" 2>/dev/null && echo applies || echo rejected)"
   check "original workspace is untouched" "    return a - b" "$(sed -n 2p "$workspace/calc.py")"
+  cp -a "$workspace" "$scratch/applied" && git -C "$scratch/applied" apply "$patch" 2>/dev/null
+  check "applied, it gives what the sandbox has" "$(in_sandbox iso "cd /workspace && $listing")" "$(cd "$scratch/applied" && sh -c "$listing" 2>&1)"
 
   echo "hard kill"
   pkill -9 -f "exec -i goose-sandbox-iso " 2>/dev/null
@@ -158,7 +170,9 @@ fi
 
 echo "orphans"
 if start_sandbox orphan; then
-  # Whoever started it disappears, finalizer included: nothing is left to delete the pod.
+  # Once its agent has started (a pod that never gets one waits five minutes for it),
+  # whoever started it disappears, finalizer included: nothing is left to delete the pod.
+  for _ in $(seq 1 30); do in_sandbox orphan 'test -s /tmp/.goose-sandbox-agent' >/dev/null && break; sleep 1; done
   pkill -9 -f "goose-sandbox-acp-k8s --finalize .*/orphan " 2>/dev/null
   pkill -9 -f "exec -i goose-sandbox-orphan " 2>/dev/null
   phase() { admin -n goose-sandbox get pod goose-sandbox-orphan -o jsonpath='{.status.phase}' 2>/dev/null; }
@@ -180,6 +194,34 @@ if start_sandbox mem GOOSE_SANDBOX_MEMORY=600Mi; then
 else
   check "sandbox starts" started "did not start"
 fi
+echo "several at once"
+if start_sandbox par1 && start_sandbox par2 && start_sandbox par3; then
+  for n in 1 2 3; do in_sandbox "par$n" "echo $n > /workspace/from-$n.txt" >/dev/null; done
+  for n in 1 2 3; do
+    patch=$("$launcher" --collect "$GOOSE_SANDBOX_STATE_DIR/par$n")
+    check "sandbox $n returns its own change only" "from-$n.txt" "$(grep '^+++ b/' "$patch" 2>/dev/null | cut -c7- | tr '\n' ' ' | sed 's/ $//')"
+  done
+
+  echo "router restart"
+  # The certificate is made anew at each start; the key it carries is what must stay.
+  authority() { in_sandbox par1 "curl -s -m 5 http://$router:8080/ca.pem" | openssl x509 -noout -pubkey 2>/dev/null | sha256sum; }
+  before=$(authority)
+  admin -n goose-router rollout restart deployment/goose-router >/dev/null
+  admin -n goose-router rollout status deployment/goose-router --timeout=120s >/dev/null
+  reached=000
+  for _ in $(seq 1 30); do
+    reached=$(in_sandbox par1 "curl -s -m 5 -o /dev/null -w '%{http_code}' http://$router:8080/anthropic/v1/models; true" | tail -c 3)
+    [ "$reached" = 000 ] || break
+    sleep 1
+  done
+  check "a running sandbox reaches the new router" 403 "$reached"
+  check "and still trusts it" "$before" "$(authority)"
+  stop_holders
+  check "all are removed afterwards" "yes yes yes" "$(pod_gone par1 60) $(pod_gone par2 20) $(pod_gone par3 20)"
+else
+  check "three sandboxes start" started "did not start"
+fi
+
 if $slow; then
   if start_sandbox disk GOOSE_SANDBOX_WORKSPACE_SIZE=50Mi; then
     in_sandbox disk 'dd if=/dev/zero of=/workspace/big bs=1M count=200' >/dev/null
@@ -250,6 +292,31 @@ if admin -n goose-parent get deployment goose-parent >/dev/null 2>&1; then
     check "removes it when asked" yes "$(pod_gone "$id" 40)"
   else
     check "starts a sandbox" "an id" "$made"
+  fi
+  echo "spawner restart"
+  # A launcher in the parent pod with a sandbox open, as goose would hold it.
+  in_parent 'rm -rf /workspace/e2e-sp /tmp/e2e-sp && mkdir -p /workspace/e2e-sp /tmp/e2e-sp && cd /workspace/e2e-sp && echo one > a.txt && git init -q \
+    && (setsid sh -c "sleep 600 | goose-sandbox-acp /workspace/e2e-sp /tmp/e2e-sp/run" >/dev/null 2>&1 &)'
+  held=
+  for _ in $(seq 1 60); do
+    held=$(in_parent 'cat /tmp/e2e-sp/run/sandbox-id 2>/dev/null')
+    [ -n "$held" ] && admin -n goose-sandbox exec "goose-sandbox-$held" -- test -e /workspace/a.txt 2>/dev/null && break
+    sleep 1
+  done
+  if [ -n "$held" ]; then
+    in_sandbox "$held" 'echo two > /workspace/a.txt' >/dev/null
+    admin -n goose-spawner rollout restart deployment/goose-spawner >/dev/null
+    admin -n goose-spawner rollout status deployment/goose-spawner --timeout=120s >/dev/null
+    kept=no
+    for _ in $(seq 1 90); do
+      [ "$(in_parent 'grep -c "^+two" /tmp/e2e-sp/run/changes.patch 2>/dev/null')" = 1 ] && { kept=yes; break; }
+      sleep 1
+    done
+    check "the work comes back when the spawner restarts under it" yes "$kept"
+    check "and the sandbox is removed" yes "$(pod_gone "$held" 60)"
+    in_parent 'pkill -f "sleep 600" 2>/dev/null; true' >/dev/null
+  else
+    check "a sandbox starts through the spawner launcher" started "did not start"
   fi
   gateway=$(in_parent 'curl -s -m 8 -o /dev/null -w "%{http_code}" -X POST "$ANTHROPIC_HOST/v1/messages" -H content-type:application/json -d "{}"; true' | tail -c 3)
   case $gateway in 000) check "reaches its model gateway" "an answer" 000 ;; *) check "reaches its model gateway" ok ok ;; esac
