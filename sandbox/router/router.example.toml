@@ -44,7 +44,7 @@ allow = [
 # allow = [{ methods = ["GET"], path_prefix = "/packages" }]
 
 # Go modules, and the checksums that prove them: read-only, no credential. The sandbox
-# image sets GOPROXY to the first; `go` finds both through HTTPS_PROXY.
+# image sets GOPROXY to the first; `go` finds them all through HTTPS_PROXY.
 # [[route]]
 # name = "go-modules"
 # host = "proxy.golang.org"
@@ -54,6 +54,12 @@ allow = [
 # name = "go-checksums"
 # host = "sum.golang.org"
 # allow = [{ methods = ["GET"], path_prefix = "/" }]
+#
+# The module proxy hands the larger downloads to this store.
+# [[route]]
+# name = "go-module-files"
+# host = "storage.googleapis.com"
+# allow = [{ methods = ["GET"], path_prefix = "/proxy-golang-org-prod" }]
 
 # ---- The parent goose ----
 # The parent has listeners of its own, and only routes marked `for = "parent"` answer
