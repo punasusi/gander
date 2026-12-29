@@ -19,6 +19,8 @@
 #                               another namespace can then be given too:
 #   GOOSE_SANDBOX_CODE_WRITER_NAMESPACE  gets a claim `goose-code` on the same folder, for
 #                               whatever keeps the code up to date; it must run on that node
+#   GOOSE_SANDBOX_PUSH_FORKS    hosts where the parent pushes to a fork, as goose-push's
+#                               GOOSE_PUSH_FORKS: `host=owner`, space separated
 #   GOOSE_SANDBOX_CLIENT_NAMESPACE  may call the parent's ACP server, and gets a copy of
 #                               its key as the Secret `goose-serve`
 #   GOOSE_SANDBOX_CLIENT_SERVICE_ACCOUNT  in that namespace, may also open a shell in the
@@ -45,7 +47,8 @@ manifest() {
     -e "s#^    spec:\$#&\n      nodeSelector: {kubernetes.io/hostname: $node}\n      tolerations: [{operator: Exists}]#"
     -e "s#^( *)- \\{name: GOOSE_SPAWNER_IMAGE,.*#&\n\\1- {name: GOOSE_SPAWNER_NODE, value: \"$node\"}#"
   )
-  sed -E -e '' "${images[@]}" "${placement[@]}" "$1"
+  sed -E -e "s#(name: GOOSE_PUSH_FORKS, value: )\"\"#\\1\"${GOOSE_SANDBOX_PUSH_FORKS:-}\"#" \
+    "${images[@]}" "${placement[@]}" "$1"
 }
 
 if [ -z "$registry" ]; then

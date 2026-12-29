@@ -60,6 +60,10 @@ proxy_listen = "0.0.0.0:8083"
 # repository: it then gets itself a token for that one repository, for an hour at a
 # time, and only the app's private key is kept:
 #   inject = [{ header = "authorization", basic_user = "x-access-token", github_app = { id = "APP-ID", key_file = "/secrets/github-app-key", repository = "OWNER/REPO" } }]
+#
+# Another git host works the same way, with its own `host` and a token for a user there.
+# Where work should go to a fork and never to the repository itself, name the fork's
+# path here and set GOOSE_SANDBOX_PUSH_FORKS for up.sh, so goose-push sends it there.
 # [[route]]
 # name = "github-push"
 # for = "parent"

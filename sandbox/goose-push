@@ -1,24 +1,41 @@
 #!/usr/bin/env bash
-# Pushes the work in a goose-workspace clone to its repository on GitHub, as a branch.
+# Pushes the work in a goose-workspace clone to its repository's host, as a branch.
 #
-# The parent goose holds no GitHub credential. The push goes through the router, which
+# The parent goose holds no credential for it. The push goes through the router, which
 # adds the credential, and only to the repositories the router's parent routes name.
+# On a host where work goes to a fork and not to the repository itself, the branch is
+# pushed to the fork of the same name (GOOSE_PUSH_FORKS); whoever owns the pull requests
+# opens one from there.
 # What may be pushed where (not the default branch, say) is for the token's own
 # permissions and the repository's branch protection to decide: the router sees which
 # repository a push is for, not which branch.
 #
-# usage: goose-push [branch]     (in a goose-workspace clone; default: the current branch)
+# usage: goose-push [-n] [branch]  (in a goose-workspace clone; default: the current branch)
+#   -n                  only print where the branch would be pushed
 #   GOOSE_ROUTER_URL    the router's listener for the parent, where its authority is fetched
 #   GOOSE_ROUTER_PROXY  the router's HTTPS proxy for the parent
 #   GOOSE_PUSH_URL      where to push, if not the address goose-workspace recorded
+#   GOOSE_PUSH_FORKS    hosts where pushes go to a fork, as `host=owner` separated by
+#                       spaces: https://host/anyone/repo.git becomes https://host/owner/repo.git
 set -euo pipefail
+
+only_print=false
+if [ "${1:-}" = -n ]; then only_print=true; shift; fi
 
 router=${GOOSE_ROUTER_URL:?set GOOSE_ROUTER_URL to the router listener for the parent}
 proxy=${GOOSE_ROUTER_PROXY:?set GOOSE_ROUTER_PROXY to the router proxy for the parent}
 url=${GOOSE_PUSH_URL:-$(git config --get goose.pushurl || true)}
 [ -n "$url" ] || { echo "goose-push: this clone has no push address (goose.pushurl)" >&2; exit 1; }
+if [ -z "${GOOSE_PUSH_URL:-}" ]; then
+  rest=${url#https://}; host=${rest%%/*}; path=${rest#*/}
+  for fork in ${GOOSE_PUSH_FORKS:-}; do
+    [ "${fork%%=*}" != "$host" ] || url="https://$host/${fork#*=}/${path#*/}"
+  done
+fi
 branch=${1:-$(git symbolic-ref --quiet --short HEAD || true)}
 [ -n "$branch" ] || { echo "goose-push: not on a branch; name one" >&2; exit 1; }
+
+if $only_print; then echo "$url"; exit 0; fi
 
 authority=$(mktemp)
 trap 'rm -f "$authority"' EXIT
