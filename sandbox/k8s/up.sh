@@ -66,27 +66,25 @@ k -n goose-router create secret generic goose-router-secrets --from-file="$confi
   --dry-run=client -o yaml | k apply -f - >/dev/null
 if [ -n "${GOOSE_SANDBOX_K3D_CLUSTER:-}" ] &&
   { [ -n "$registry" ] || docker image inspect goose-parent:latest >/dev/null 2>&1; }; then
-  # On k3d the code volume is a stand-in, and the parent's model gateway is on the host.
+  # On k3d the code volume is a stand-in, and the model gateway is on the host.
   [ -n "$registry" ] || k3d image import -c "$GOOSE_SANDBOX_K3D_CLUSTER" goose-parent:latest >/dev/null
   k apply -f "$here/parent-netpol.yaml" >/dev/null
   k apply -f "$here/code-pvc-k3d.yaml" >/dev/null
-  cidr=$(docker network inspect "k3d-$GOOSE_SANDBOX_K3D_CLUSTER" --format '{{(index .IPAM.Config 0).Subnet}}')
   # k3d gives the host the name host.k3d.internal when it starts the cluster, and the
-  # name is lost when the machine restarts under it. The parent's gateway is reached by
-  # that name, so it is put back.
+  # name is lost when the machine restarts under it. The router reaches the model gateway
+  # by that name, so it is put back.
   hosts=$(k -n kube-system get configmap coredns -o jsonpath='{.data.NodeHosts}')
   if ! grep -q ' host\.k3d\.internal$' <<<"$hosts"; then
     gateway=$(docker network inspect "k3d-$GOOSE_SANDBOX_K3D_CLUSTER" --format '{{(index .IPAM.Config 0).Gateway}}')
     k -n kube-system patch configmap coredns --type merge \
       -p "$(jq -n --arg hosts "$hosts"$'\n'"$gateway host.k3d.internal"$'\n' '{data: {NodeHosts: $hosts}}')" >/dev/null
   fi
-  sed "s|K3D_NETWORK_CIDR|$cidr|" "$here/parent-netpol-k3d.yaml" | k apply -f - >/dev/null
+  k -n goose-parent delete networkpolicy parent-egress-host-gateway --ignore-not-found >/dev/null
   manifest "$here/parent.yaml" | k apply -f - >/dev/null
   k -n goose-parent rollout restart deployment/goose-parent >/dev/null
   k -n goose-parent rollout status deployment/goose-parent --timeout=120s >/dev/null
 elif [ -n "$registry" ]; then
-  # Elsewhere the claim `goose-code` must exist, and parent.yaml's model settings must
-  # suit the cluster: see the gateway route in router.example.toml.
+  # Elsewhere the claim `goose-code` must exist.
   k apply -f "$here/parent-netpol.yaml" >/dev/null
   manifest "$here/parent.yaml" | k apply -f - >/dev/null
 fi

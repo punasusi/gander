@@ -253,6 +253,8 @@ if admin -n goose-parent get deployment goose-parent >/dev/null 2>&1; then
   fi
   gateway=$(in_parent 'curl -s -m 8 -o /dev/null -w "%{http_code}" -X POST "$ANTHROPIC_HOST/v1/messages" -H content-type:application/json -d "{}"; true' | tail -c 3)
   case $gateway in 000) check "reaches its model gateway" "an answer" 000 ;; *) check "reaches its model gateway" ok ok ;; esac
+  check "reaches it only through the router" 000 "$(pcode http://host.k3d.internal:8787/)"
+  check "the sandbox listener has no gateway route" 000 "$(pcode -X POST http://goose-router.goose-router.svc.cluster.local:8080/gateway/v1/messages)"
   if $live; then
     echo "delegation from the parent pod"
     in_parent 'rm -rf /workspace/e2e && mkdir -p /workspace/e2e && cd /workspace/e2e && printf "def add(a, b):\n    return a - b\n" > calc.py && git init -q' >/dev/null

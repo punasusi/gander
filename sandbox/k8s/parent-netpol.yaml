@@ -1,9 +1,7 @@
 # Network lockdown for the parent goose. The parent runs model-directed commands, so it
 # gets only what it needs: DNS, the spawner and the router's listeners for the parent.
 # It cannot reach the Kubernetes API, the internet, or the router's listeners for
-# sandboxes. A model gateway reached through the router (see router.example.toml) needs
-# nothing more; one reached directly needs a rule of its own, as parent-netpol-k3d.yaml
-# adds on local k3d.
+# sandboxes. Its model is reached through the router too (see router.example.toml).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

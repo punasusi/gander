@@ -7,7 +7,8 @@
 # any time. The parent never works there: `goose-workspace <repository>` makes it a clone
 # of its own under /workspace, which is scratch space.
 #
-# The model settings below are for local k3d, where the gateway runs on the host.
+# The model is reached through the router's `gateway` route (router.example.toml), which
+# adds whatever the gateway wants. The parent holds no model credential.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -36,8 +37,8 @@ spec:
             - {name: HOME, value: /home/goose}
             - {name: GOOSE_PROVIDER, value: anthropic}
             - {name: GOOSE_MODEL, value: claude-sonnet-4-6}
-            - {name: ANTHROPIC_HOST, value: "http://host.k3d.internal:8787"}
-            - {name: ANTHROPIC_API_KEY, value: local-proxy}
+            - {name: ANTHROPIC_HOST, value: "http://goose-router.goose-router.svc.cluster.local:8082/gateway"}
+            - {name: ANTHROPIC_API_KEY, value: set-by-router}
             # For goose-push: the router's listeners for the parent.
             - {name: GOOSE_ROUTER_URL, value: "http://goose-router.goose-router.svc.cluster.local:8082"}
             - {name: GOOSE_ROUTER_PROXY, value: "http://goose-router.goose-router.svc.cluster.local:8083"}

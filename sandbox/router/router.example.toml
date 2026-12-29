@@ -67,17 +67,19 @@ proxy_listen = "0.0.0.0:8083"
 # inject = [{ header = "authorization", basic_user = "x-access-token", file = "/secrets/github" }]
 # limit = { all_per_day = 500 }
 
-# The parent's model, when it sits behind a gateway that wants headers goose cannot send
-# itself. The parent is then set to ANTHROPIC_HOST=http://<router>:8082/gateway with any
-# placeholder as ANTHROPIC_API_KEY, and holds none of these values.
-# [[route]]
-# name = "gateway"
-# for = "parent"
-# prefix = "/gateway"
-# upstream = "http://GATEWAY-HOST/Anthropic"
-# allow = [{ methods = ["POST"], path_prefix = "/v1/messages" }]
-# inject = [
-#     { header = "x-api-key", file = "/secrets/gateway-api-key" },
-#     { header = "ocp-apim-subscription-key", file = "/secrets/gateway-subscription-key" },
-#     { header = "user", file = "/secrets/gateway-user" },
-# ]
+# The parent's model. parent.yaml sets ANTHROPIC_HOST=http://<router>:8082/gateway and a
+# placeholder key, so the parent holds none of these values; the router adds the headers
+# the gateway wants, including ones goose cannot send itself. Replace GATEWAY-HOST and
+# put each value in its file. For a gateway that wants no credential, such as a local
+# proxy on a k3d host (upstream = "http://host.k3d.internal:8787"), leave `inject` out.
+[[route]]
+name = "gateway"
+for = "parent"
+prefix = "/gateway"
+upstream = "http://GATEWAY-HOST/Anthropic"
+allow = [{ methods = ["POST"], path_prefix = "/v1/messages" }]
+inject = [
+    { header = "x-api-key", file = "/secrets/gateway-api-key" },
+    { header = "ocp-apim-subscription-key", file = "/secrets/gateway-subscription-key" },
+    { header = "user", file = "/secrets/gateway-user" },
+]
