@@ -137,7 +137,7 @@ async fn connection(
     let host = head.as_deref().and_then(connect_host).map(str::to_string);
     let allowed = host
         .as_deref()
-        .filter(|host| router.route_for_host(audience, host).is_some());
+        .filter(|host| router.routes_for_host(audience, host).next().is_some());
     let Some(host) = allowed.map(str::to_string) else {
         let target = head
             .as_deref()

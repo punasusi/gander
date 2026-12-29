@@ -15,11 +15,14 @@ async fn upstream(request: Request) -> Response {
         .iter()
         .map(|(name, value)| (name.to_string(), value.to_str().unwrap_or("").into()))
         .collect();
+    let (request, body) = request.into_parts();
+    let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
     let seen = serde_json::json!({
-        "method": request.method().as_str(),
-        "path": request.uri().path(),
-        "query": request.uri().query(),
+        "method": request.method.as_str(),
+        "path": request.uri.path(),
+        "query": request.uri.query(),
         "headers": headers,
+        "body_bytes": body.len(),
     });
     Response::builder()
         .header("content-type", "application/json")
@@ -677,4 +680,138 @@ async fn sends_nothing_upstream_when_the_app_key_is_no_key() {
         .unwrap();
     assert_eq!(response.status(), 502);
     assert!(github.tokens.lock().unwrap().is_empty());
+}
+
+/// A push request as git writes it: each ref update as a line with its length in front,
+/// the first one with capabilities, then `0000` and the objects.
+fn push_body(updates: &[(&str, &str, &str)]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (index, (old, new, name)) in updates.iter().enumerate() {
+        let capabilities = if index == 0 {
+            "\0report-status side-band-64k"
+        } else {
+            ""
+        };
+        let line = format!("{old} {new} {name}{capabilities}\n");
+        body.extend_from_slice(format!("{:04x}{line}", line.len() + 4).as_bytes());
+    }
+    body.extend_from_slice(b"0000PACK-and-then-the-objects");
+    body
+}
+
+const NONE: &str = "0000000000000000000000000000000000000000";
+const ONE: &str = "1111111111111111111111111111111111111111";
+const TWO: &str = "2222222222222222222222222222222222222222";
+
+#[test]
+fn reads_what_a_push_asks_for() {
+    let body = push_body(&[
+        (NONE, ONE, "refs/heads/work-a"),
+        (ONE, TWO, "refs/heads/main"),
+    ]);
+    let updates = ref_updates(&body).unwrap().unwrap();
+    assert_eq!(updates.len(), 2);
+    assert_eq!(updates[0].name, "refs/heads/work-a");
+    assert_eq!(updates[1].old, ONE);
+    // Cut short, it is not judged yet; what is no push at all is refused.
+    assert_eq!(ref_updates(&body[..30]).unwrap(), None);
+    assert!(ref_updates(b"PACK....").is_err());
+    assert!(ref_updates(b"0009hello0000").is_err());
+    // What git sends first to a server that may want a login: nothing to do.
+    assert_eq!(ref_updates(b"0000").unwrap(), Some(Vec::new()));
+}
+
+async fn router_for_new_branches() -> String {
+    let upstream = serve(axum::Router::new().fallback(upstream)).await;
+    let config: Config = toml::from_str(&format!(
+        r#"
+        listen = "127.0.0.1:0"
+        [[route]]
+        name = "push"
+        prefix = "/git"
+        upstream = "http://{upstream}"
+        allow = [{{ methods = ["POST"], path_prefix = "/org/repo.git/git-receive-pack", push = {{ new_branches = "work-" }} }}]
+        "#
+    ))
+    .unwrap();
+    let address = serve(app(super::router(config).unwrap(), Audience::Sandbox)).await;
+    format!("http://{address}/git/org/repo.git/git-receive-pack")
+}
+
+#[tokio::test]
+async fn a_push_may_only_make_new_branches_of_the_agreed_name() {
+    let push = router_for_new_branches().await;
+    let send = |body: Vec<u8>| client().post(&push).body(body).send();
+
+    let new_branch = push_body(&[(NONE, ONE, "refs/heads/work-a")]);
+    let sent = new_branch.len();
+    let seen: serde_json::Value = send(new_branch).await.unwrap().json().await.unwrap();
+    // All of it arrives upstream, the part the router read first included.
+    assert_eq!(seen["body_bytes"], sent);
+
+    for refused in [
+        push_body(&[(ONE, TWO, "refs/heads/work-a")]),
+        push_body(&[(ONE, NONE, "refs/heads/work-a")]),
+        push_body(&[(NONE, ONE, "refs/heads/main")]),
+        push_body(&[(NONE, ONE, "refs/tags/work-a")]),
+        push_body(&[
+            (NONE, ONE, "refs/heads/work-a"),
+            (ONE, TWO, "refs/heads/main"),
+        ]),
+        b"not a push".to_vec(),
+        b"00".to_vec(),
+    ] {
+        assert_eq!(send(refused).await.unwrap().status(), 403);
+    }
+    assert_eq!(send(b"0000".to_vec()).await.unwrap().status(), 200);
+}
+
+#[tokio::test]
+async fn routes_that_share_a_host_each_take_what_their_rules_allow() {
+    let upstream = serve(axum::Router::new().fallback(upstream)).await;
+    let (first, second) = (
+        secret_file("first", "for-one"),
+        secret_file("second", "for-two"),
+    );
+    let route = |name: &str, secret: &Path| {
+        format!(
+            r#"
+            [[route]]
+            name = "{name}"
+            host = "example.test"
+            upstream = "http://{upstream}"
+            allow = [{{ methods = ["GET"], path_prefix = "/org/{name}.git" }}]
+            inject = [{{ header = "authorization", value_prefix = "Bearer ", file = "{}" }}]
+            "#,
+            secret.display()
+        )
+    };
+    let config: Config = toml::from_str(&format!(
+        "listen = \"127.0.0.1:0\"\n{}{}",
+        route("one", &first),
+        route("two", &second)
+    ))
+    .unwrap();
+    let router = super::router(config).unwrap();
+    let authority = reqwest::Certificate::from_pem(router.authority.pem.as_bytes()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(super::proxy::serve(listener, router, Audience::Sandbox));
+    let client = sandboxed_client(&proxy, authority);
+
+    for (repository, secret) in [("one", "Bearer for-one"), ("two", "Bearer for-two")] {
+        let seen: serde_json::Value = client
+            .get(format!(
+                "https://example.test/org/{repository}.git/info/refs"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(seen["headers"]["authorization"], secret);
+    }
+    let other = client.get("https://example.test/org/three.git/info/refs");
+    assert_eq!(other.send().await.unwrap().status(), 403);
 }

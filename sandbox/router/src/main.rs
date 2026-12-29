@@ -15,6 +15,9 @@
 //! is for sandboxes unless it says it is for the parent, so what the parent may do, such
 //! as push a branch, is never open to a sandbox, and the other way round.
 //!
+//! A rule that lets `git push` through can say what a push may do: the router reads
+//! which refs the push would change before any of it goes upstream.
+//!
 //! A route's credential is a secret read from a file, or a token the router gets for
 //! itself as a GitHub App: short-lived, and good for one repository only.
 //!
@@ -30,7 +33,7 @@ use axum::body::Body;
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;
-use futures_util::TryStreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -176,6 +179,89 @@ struct Rule {
     path_prefix: String,
     /// The path must also end like this, when given.
     path_suffix: Option<String>,
+    /// For a rule that lets `git push` through (`.../git-receive-pack`): what a push may
+    /// do. Without it, a push may do whatever the credential may.
+    push: Option<Push>,
+}
+
+/// What a push through a rule may do: nothing but make new branches whose names start
+/// like this. An existing branch is never moved or deleted, and no tag is touched.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Push {
+    new_branches: String,
+}
+
+/// A push states what it wants done to which refs before it sends any objects. More than
+/// this many bytes of that is no push the router lets through.
+const MAX_PUSH_COMMANDS: usize = 64 * 1024;
+
+/// One thing a push asks for: move `name` from the commit `old` to the commit `new`.
+#[derive(Debug, PartialEq)]
+struct RefUpdate {
+    old: String,
+    new: String,
+    name: String,
+}
+
+/// Reads what a push asks for from the start of its request, as git writes it: lines
+/// that each begin with their own length, ended by `0000`. `None` means the end has not
+/// arrived yet.
+fn ref_updates(body: &[u8]) -> Result<Option<Vec<RefUpdate>>, &'static str> {
+    let mut updates = Vec::new();
+    let mut at = 0;
+    loop {
+        let Some(length) = body.get(at..at + 4) else {
+            return Ok(None);
+        };
+        let length = std::str::from_utf8(length)
+            .ok()
+            .and_then(|digits| usize::from_str_radix(digits, 16).ok())
+            .ok_or("it is not a push")?;
+        if length == 0 {
+            return Ok(Some(updates));
+        }
+        if length < 4 {
+            return Err("it is not a push");
+        }
+        let Some(line) = body.get(at + 4..at + length) else {
+            return Ok(None);
+        };
+        at += length;
+        // The first line carries the client's capabilities after a zero byte.
+        let line = line.split(|byte| *byte == 0).next().unwrap_or_default();
+        let line = std::str::from_utf8(line).map_err(|_| "it is not a push")?;
+        let mut words = line.trim_end_matches('\n').split(' ');
+        match (words.next(), words.next(), words.next(), words.next()) {
+            (Some("shallow"), Some(_), None, None) => {}
+            (Some(old), Some(new), Some(name), None) => updates.push(RefUpdate {
+                old: old.to_string(),
+                new: new.to_string(),
+                name: name.to_string(),
+            }),
+            _ => return Err("it holds something other than ref updates"),
+        }
+    }
+}
+
+impl Push {
+    fn permits(&self, update: &RefUpdate) -> Result<(), String> {
+        let zero = |id: &str| !id.is_empty() && id.bytes().all(|byte| byte == b'0');
+        let branch = update.name.strip_prefix("refs/heads/");
+        if !branch.is_some_and(|branch| branch.starts_with(&self.new_branches)) {
+            return Err(format!(
+                "{} is not a branch named {}...",
+                update.name, self.new_branches
+            ));
+        }
+        if !zero(&update.old) {
+            return Err(format!("{} exists already", update.name));
+        }
+        if zero(&update.new) {
+            return Err(format!("{} would be deleted", update.name));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -339,6 +425,7 @@ enum Refusal {
     NoRoute,
     BadPath,
     NotAllowed(String),
+    Push(String, String),
     Limited(String, &'static str),
     Secret(String),
     Upstream(String),
@@ -347,7 +434,7 @@ enum Refusal {
 impl Refusal {
     fn status(&self) -> StatusCode {
         match self {
-            Refusal::NoRoute | Refusal::NotAllowed(_) => StatusCode::FORBIDDEN,
+            Refusal::NoRoute | Refusal::NotAllowed(_) | Refusal::Push(..) => StatusCode::FORBIDDEN,
             Refusal::BadPath => StatusCode::BAD_REQUEST,
             Refusal::Limited(..) => StatusCode::TOO_MANY_REQUESTS,
             Refusal::Secret(_) | Refusal::Upstream(_) => StatusCode::BAD_GATEWAY,
@@ -359,6 +446,7 @@ impl Refusal {
             Refusal::NoRoute => "no route for this path".into(),
             Refusal::BadPath => "path is not in plain form".into(),
             Refusal::NotAllowed(route) => format!("not allowed by route '{route}'"),
+            Refusal::Push(route, why) => format!("push refused by route '{route}': {why}"),
             Refusal::Limited(route, limit) => {
                 format!("route '{route}' has reached its limit on {limit}")
             }
@@ -387,8 +475,8 @@ fn under(path: &str, prefix: &str) -> bool {
 }
 
 impl Route {
-    fn allows(&self, method: &str, path: &str) -> bool {
-        self.allow.iter().any(|rule| {
+    fn rule(&self, method: &str, path: &str) -> Option<&Rule> {
+        self.allow.iter().find(|rule| {
             (rule.methods.is_empty() || rule.methods.iter().any(|m| m.eq_ignore_ascii_case(method)))
                 && under(path, &rule.path_prefix)
                 && rule
@@ -493,14 +581,23 @@ impl Router {
         if !is_plain(&path) {
             return Err(Refusal::BadPath);
         }
-        let route = self
-            .route_for_host(audience, host)
+        // Several routes may share a host, one per repository say: the one whose rules
+        // allow the request takes it.
+        let method = request.method().as_str();
+        let routes = || self.routes_for_host(audience, host);
+        let route = routes()
+            .find(|route| route.rule(method, &path).is_some())
+            .or_else(|| routes().next())
             .ok_or(Refusal::NoRoute)?;
         self.forward(route, client, path, request).await
     }
 
-    fn route_for_host(&self, audience: Audience, host: &str) -> Option<&Route> {
-        self.config.routes.iter().find(|route| {
+    fn routes_for_host<'a>(
+        &'a self,
+        audience: Audience,
+        host: &'a str,
+    ) -> impl Iterator<Item = &'a Route> {
+        self.config.routes.iter().filter(move |route| {
             route.audience == audience
                 && route
                     .host
@@ -516,8 +613,33 @@ impl Router {
         rest: String,
         request: Request,
     ) -> Result<(String, Response), Refusal> {
-        if !route.allows(request.method().as_str(), &rest) {
-            return Err(Refusal::NotAllowed(route.name.clone()));
+        let rule = route
+            .rule(request.method().as_str(), &rest)
+            .ok_or_else(|| Refusal::NotAllowed(route.name.clone()))?;
+        let (request, body) = request.into_parts();
+        let mut body = body.into_data_stream();
+        // What has been read of the body to judge a push, and is sent on before the rest.
+        let mut read = Vec::new();
+        if let Some(push) = &rule.push {
+            let refused = |why: String| Refusal::Push(route.name.clone(), why);
+            if request.headers.contains_key("content-encoding") {
+                return Err(refused("it is encoded".into()));
+            }
+            let updates = loop {
+                match ref_updates(&read).map_err(|why| refused(why.into()))? {
+                    Some(updates) => break updates,
+                    None if read.len() > MAX_PUSH_COMMANDS => {
+                        return Err(refused("it asks for too much at once".into()))
+                    }
+                    None => match body.next().await {
+                        Some(Ok(more)) => read.extend_from_slice(&more),
+                        _ => return Err(refused("it ended early".into())),
+                    },
+                }
+            };
+            for update in &updates {
+                push.permits(update).map_err(refused)?;
+            }
         }
         self.usage
             .lock()
@@ -526,7 +648,7 @@ impl Router {
             .map_err(|limit| Refusal::Limited(route.name.clone(), limit))?;
 
         let mut url = format!("{}{}", route.upstream().trim_end_matches('/'), rest);
-        if let Some(query) = request.uri().query() {
+        if let Some(query) = request.uri.query() {
             url.push('?');
             url.push_str(query);
         }
@@ -537,7 +659,7 @@ impl Router {
             .filter_map(|inject| HeaderName::try_from(inject.header.as_str()).ok())
             .collect();
         let mut headers = reqwest::header::HeaderMap::new();
-        for (name, value) in request.headers() {
+        for (name, value) in &request.headers {
             if !DROPPED.contains(&name.as_str()) && !injected.contains(name) {
                 headers.append(name.clone(), value.clone());
             }
@@ -553,11 +675,13 @@ impl Router {
             headers.insert(name, value);
         }
 
-        let method = request.method().clone();
-        let body = reqwest::Body::wrap_stream(request.into_body().into_data_stream());
+        let read = futures_util::stream::once(async move {
+            Ok::<_, axum::Error>(axum::body::Bytes::from(read))
+        });
+        let body = reqwest::Body::wrap_stream(read.chain(body));
         let upstream = self
             .client
-            .request(method, url)
+            .request(request.method, url)
             .headers(headers)
             .body(body)
             .send()

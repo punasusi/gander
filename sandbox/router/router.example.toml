@@ -52,9 +52,9 @@ proxy_listen = "0.0.0.0:8083"
 
 # Pushing work to GitHub (goose-push). One route per repository the parent may push to;
 # replace OWNER/REPO. The secret is a token that can write to that repository, and
-# nothing in the cluster but the router holds it. The router sees which repository a
-# push is for, not which branch: keep the token's permissions narrow and protect the
-# branches that matter on GitHub.
+# nothing in the cluster but the router holds it. Unless a rule says what a push
+# may do (see `push` below), any branch can be pushed: keep the token's permissions narrow and protect the
+# branches that matter on GitHub, or use the `push` setting below.
 #
 # In place of a token in a file, the router can act as a GitHub App installed on the
 # repository: it then gets itself a token for that one repository, for an hour at a
@@ -64,6 +64,11 @@ proxy_listen = "0.0.0.0:8083"
 # Another git host works the same way, with its own `host` and a token for a user there.
 # Where work should go to a fork and never to the repository itself, name the fork's
 # path here and set GOOSE_SANDBOX_PUSH_FORKS for up.sh, so goose-push sends it there.
+#
+# `push = { new_branches = "work-" }` on the receive-pack rule narrows what a push may do
+# to making new branches whose names start that way, as goose-workspace names them. The
+# router then refuses a push that moves or deletes any branch, or touches a tag,
+# whatever the credential would allow.
 # [[route]]
 # name = "github-push"
 # for = "parent"
@@ -71,7 +76,7 @@ proxy_listen = "0.0.0.0:8083"
 # allow = [
 #     { methods = ["GET"], path_prefix = "/OWNER/REPO.git/info/refs" },
 #     { methods = ["POST"], path_prefix = "/OWNER/REPO.git/git-upload-pack" },
-#     { methods = ["POST"], path_prefix = "/OWNER/REPO.git/git-receive-pack" },
+#     { methods = ["POST"], path_prefix = "/OWNER/REPO.git/git-receive-pack", push = { new_branches = "work-" } },
 # ]
 # inject = [{ header = "authorization", basic_user = "x-access-token", file = "/secrets/github" }]
 # limit = { all_per_day = 500 }
