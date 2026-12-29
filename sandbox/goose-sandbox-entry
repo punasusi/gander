@@ -6,7 +6,7 @@ ca="$HOME/router-ca.pem"
 if [ -n "${GOOSE_SANDBOX_ROUTER_URL:-}" ] \
   && curl -fsS -m 10 -o "$ca" "$GOOSE_SANDBOX_ROUTER_URL/ca.pem" 2>/dev/null; then
   export SSL_CERT_FILE="$ca" NODE_EXTRA_CA_CERTS="$ca" GIT_SSL_CAINFO="$ca"
-  export CURL_CA_BUNDLE="$ca" REQUESTS_CA_BUNDLE="$ca" PIP_CERT="$ca"
+  export CURL_CA_BUNDLE="$ca" REQUESTS_CA_BUNDLE="$ca" PIP_CERT="$ca" CARGO_HTTP_CAINFO="$ca"
 fi
 # The workspace is a volume that belongs to the pod, not to this user, and git refuses to
 # work in a directory like that unless told it is safe.

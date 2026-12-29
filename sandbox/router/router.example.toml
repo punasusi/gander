@@ -61,6 +61,29 @@ allow = [
 # host = "storage.googleapis.com"
 # allow = [{ methods = ["GET"], path_prefix = "/proxy-golang-org-prod" }]
 
+# Rust crates, read-only, for `cargo` in a sandbox.
+# [[route]]
+# name = "crates-index"
+# host = "index.crates.io"
+# allow = [{ methods = ["GET"], path_prefix = "/" }]
+#
+# [[route]]
+# name = "crates-files"
+# host = "static.crates.io"
+# allow = [{ methods = ["GET"], path_prefix = "/" }]
+
+# Files GitHub serves from hosts of their own: raw files and release downloads, which
+# is how the Kubernetes test binaries of controller projects (envtest) arrive.
+# [[route]]
+# name = "github-raw"
+# host = "raw.githubusercontent.com"
+# allow = [{ methods = ["GET"], path_prefix = "/" }]
+#
+# [[route]]
+# name = "github-release-assets"
+# host = "release-assets.githubusercontent.com"
+# allow = [{ methods = ["GET"], path_prefix = "/" }]
+
 # ---- The parent goose ----
 # The parent has listeners of its own, and only routes marked `for = "parent"` answer
 # there. Sandboxes cannot reach these listeners, and their routes do not answer on them.
