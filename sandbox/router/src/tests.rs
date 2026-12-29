@@ -765,3 +765,53 @@ async fn a_push_may_only_make_new_branches_of_the_agreed_name() {
     }
     assert_eq!(send(b"0000".to_vec()).await.unwrap().status(), 200);
 }
+
+#[tokio::test]
+async fn routes_that_share_a_host_each_take_what_their_rules_allow() {
+    let upstream = serve(axum::Router::new().fallback(upstream)).await;
+    let (first, second) = (
+        secret_file("first", "for-one"),
+        secret_file("second", "for-two"),
+    );
+    let route = |name: &str, secret: &Path| {
+        format!(
+            r#"
+            [[route]]
+            name = "{name}"
+            host = "example.test"
+            upstream = "http://{upstream}"
+            allow = [{{ methods = ["GET"], path_prefix = "/org/{name}.git" }}]
+            inject = [{{ header = "authorization", value_prefix = "Bearer ", file = "{}" }}]
+            "#,
+            secret.display()
+        )
+    };
+    let config: Config = toml::from_str(&format!(
+        "listen = \"127.0.0.1:0\"\n{}{}",
+        route("one", &first),
+        route("two", &second)
+    ))
+    .unwrap();
+    let router = super::router(config).unwrap();
+    let authority = reqwest::Certificate::from_pem(router.authority.pem.as_bytes()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(super::proxy::serve(listener, router, Audience::Sandbox));
+    let client = sandboxed_client(&proxy, authority);
+
+    for (repository, secret) in [("one", "Bearer for-one"), ("two", "Bearer for-two")] {
+        let seen: serde_json::Value = client
+            .get(format!(
+                "https://example.test/org/{repository}.git/info/refs"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(seen["headers"]["authorization"], secret);
+    }
+    let other = client.get("https://example.test/org/three.git/info/refs");
+    assert_eq!(other.send().await.unwrap().status(), 403);
+}

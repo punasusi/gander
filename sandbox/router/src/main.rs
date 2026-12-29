@@ -581,14 +581,23 @@ impl Router {
         if !is_plain(&path) {
             return Err(Refusal::BadPath);
         }
-        let route = self
-            .route_for_host(audience, host)
+        // Several routes may share a host, one per repository say: the one whose rules
+        // allow the request takes it.
+        let method = request.method().as_str();
+        let routes = || self.routes_for_host(audience, host);
+        let route = routes()
+            .find(|route| route.rule(method, &path).is_some())
+            .or_else(|| routes().next())
             .ok_or(Refusal::NoRoute)?;
         self.forward(route, client, path, request).await
     }
 
-    fn route_for_host(&self, audience: Audience, host: &str) -> Option<&Route> {
-        self.config.routes.iter().find(|route| {
+    fn routes_for_host<'a>(
+        &'a self,
+        audience: Audience,
+        host: &'a str,
+    ) -> impl Iterator<Item = &'a Route> {
+        self.config.routes.iter().filter(move |route| {
             route.audience == audience
                 && route
                     .host
