@@ -850,7 +850,7 @@ fn the_log_names_what_a_jsonrpc_request_calls_and_nothing_of_its_arguments() {
     );
     assert_eq!(
         jsonrpc_calls(br#"{"jsonrpc":"2.0","id":1,"result":{}}"#),
-        "no method"
+        "answer"
     );
     assert_eq!(jsonrpc_calls(b"private words"), "not JSON");
 }
