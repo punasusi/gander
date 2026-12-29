@@ -29,6 +29,10 @@
 #                               working copies and sessions outlast the parent pod
 #   GOOSE_SANDBOX_MAX           how many sandboxes may run at once (default: 10). The quota
 #                               allows that many at their full limits.
+#   GOOSE_SANDBOX_BUILD_CACHE_SIZE  keep a build cache of this size, such as 20Gi, that
+#                               every sandbox starts from: a job fills it every few
+#                               hours from the Go modules in the code folder. Needs
+#                               GOOSE_SANDBOX_CODE_HOST_PATH.
 #   GOOSE_SANDBOX_CODE_SIZE     make the code volume `goose-code` at this size, such as
 #                               20Gi, if it does not exist; something else fills it
 #   GOOSE_SANDBOX_CODE_HOST_PATH  or make it this folder on GOOSE_SANDBOX_NODE, which
@@ -106,7 +110,16 @@ manifest() {
     -e "s#^    spec:\$#&\n      nodeSelector: {kubernetes.io/hostname: $node}\n      tolerations: [{operator: Exists}]#"
     -e "s#^( *)- \\{name: GOOSE_SPAWNER_IMAGE,.*#&\n\\1- {name: GOOSE_SPAWNER_NODE, value: \"$node\"}#"
   )
-  local most=${GOOSE_SANDBOX_MAX:-10} workspace=()
+  local most=${GOOSE_SANDBOX_MAX:-10} workspace=() cached=()
+  # With a build cache: its claim and the code's in the sandboxes' namespace, one more
+  # pod for the job that fills it, and the spawner told to mount it.
+  if [ -n "${GOOSE_SANDBOX_BUILD_CACHE_SIZE:-}" ]; then
+    most=$((most + 1))
+    cached=(
+      -e "s#^(    persistentvolumeclaims: )\"0\"#\\1\"2\"#"
+      -e "s#^( *)- \\{name: GOOSE_SPAWNER_IMAGE,.*#&\n\\1- {name: GOOSE_SPAWNER_CACHE_CLAIM, value: goose-build-cache}#"
+    )
+  fi
   [ -z "${GOOSE_SANDBOX_WORKSPACE_SIZE:-}" ] || workspace=(
     -e "s#\\{name: workspace, emptyDir: .*#{name: workspace, persistentVolumeClaim: {claimName: goose-workspace}}#"
     # Its sessions go there too, so that a client can load one again after a restart.
@@ -115,6 +128,7 @@ manifest() {
   sed -E -e "s#^(    pods: )\"10\"#\\1\"$most\"#" -e "s#^(    limits\\.cpu: )\"20\"#\\1\"$((most * 2))\"#" \
     -e "s#^(    limits\\.memory: )40Gi#\\1$((most * 4))Gi#" \
     -e "s#^(    limits\\.ephemeral-storage: )120Gi#\\1$((most * 12))Gi#" \
+    "${cached[@]}" \
     -e "s#(name: GOOSE_PUSH_FORKS, value: )\"\"#\\1\"${GOOSE_SANDBOX_PUSH_FORKS:-}\"#" \
     "${images[@]}" "${placement[@]}" "${workspace[@]}" "$1"
 }
@@ -304,6 +318,87 @@ spec:
   accessModes: [ReadWriteOnce]
   resources: {requests: {storage: $GOOSE_SANDBOX_CODE_SIZE}}
 PVC
+  fi
+  if [ -n "${GOOSE_SANDBOX_BUILD_CACHE_SIZE:-}" ]; then
+    [ -n "$code_path" ] || { echo "GOOSE_SANDBOX_BUILD_CACHE_SIZE needs GOOSE_SANDBOX_CODE_HOST_PATH" >&2; exit 1; }
+    code_claim goose-sandbox goose-code-goose-sandbox
+    k -n goose-sandbox get pvc goose-build-cache >/dev/null 2>&1 || k apply -f - >/dev/null <<PVC
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: goose-build-cache, namespace: goose-sandbox}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: $GOOSE_SANDBOX_BUILD_CACHE_SIZE}}
+PVC
+    # The job is a sandbox in all but two things: it reads the code and may write the
+    # cache. Like a sandbox it reaches nothing but the router.
+    router_ip=$(k -n goose-router get service goose-router -o jsonpath='{.spec.clusterIP}')
+    filler_image=goose-sandbox-claude:latest
+    [ -z "$registry" ] || filler_image="$registry/goose-sandbox-claude:$tag"
+    filler_node=""
+    [ -z "$node" ] || filler_node="nodeSelector: {kubernetes.io/hostname: $node}
+          tolerations: [{operator: Exists}]"
+    k apply -f - >/dev/null <<JOB
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: goose-cache-fill, namespace: goose-sandbox}
+spec:
+  schedule: "17 */4 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 3600
+      ttlSecondsAfterFinished: 3600
+      template:
+        metadata: {labels: {app: goose-cache-fill}}
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          $filler_node
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            fsGroup: 1000
+            seccompProfile: {type: RuntimeDefault}
+          containers:
+            - name: fill
+              image: $filler_image
+              imagePullPolicy: IfNotPresent
+              command: [goose-sandbox-entry]
+              workingDir: /workspace
+              env:
+                - {name: HOME, value: /home/goose}
+                - {name: GOOSE_SANDBOX_AGENT_CMD, value: "goose-cache-fill /code /cache"}
+                - {name: GOOSE_SANDBOX_ROUTER_URL, value: "http://$router_ip:8080"}
+                - {name: HTTPS_PROXY, value: "http://$router_ip:8081"}
+                - {name: https_proxy, value: "http://$router_ip:8081"}
+                - {name: NO_PROXY, value: "$router_ip,localhost,127.0.0.1"}
+                - {name: no_proxy, value: "$router_ip,localhost,127.0.0.1"}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: {drop: [ALL]}
+              resources:
+                requests: {cpu: 250m, memory: 1Gi}
+                limits: {cpu: "2", memory: 4Gi, ephemeral-storage: 12Gi}
+              volumeMounts:
+                - {name: code, mountPath: /code, readOnly: true}
+                - {name: cache, mountPath: /cache}
+                - {name: workspace, mountPath: /workspace}
+                - {name: home, mountPath: /home/goose}
+                - {name: tmp, mountPath: /tmp}
+          volumes:
+            - {name: code, persistentVolumeClaim: {claimName: goose-code, readOnly: true}}
+            - {name: cache, persistentVolumeClaim: {claimName: goose-build-cache}}
+            - {name: workspace, emptyDir: {sizeLimit: 2Gi}}
+            - {name: home, emptyDir: {sizeLimit: 6Gi}}
+            - {name: tmp, emptyDir: {sizeLimit: 4Gi}}
+JOB
   fi
   if [ -n "${GOOSE_SANDBOX_WORKSPACE_SIZE:-}" ] && ! k -n goose-parent get pvc goose-workspace >/dev/null 2>&1; then
     k apply -f - >/dev/null <<PVC

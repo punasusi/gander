@@ -1,0 +1,48 @@
+#!/bin/sh
+# Fills the build cache that sandboxes start from: for every Go module among the
+# repositories in <code>, its downloaded modules and compiled packages, as one archive
+# in <cache>/go named after the module. Run now and then in a pod of the sandbox image
+# that may write to the cache; sandboxes only read it (goose-sandbox-entry).
+#
+# Nothing from a repository is run: the code is compiled and vetted, not tested.
+#
+# usage: goose-cache-fill <code> <cache>
+set -eu
+code=${1:?usage: goose-cache-fill <code> <cache>}
+cache=${2:?usage: goose-cache-fill <code> <cache>}/go
+mkdir -p "$cache"
+
+find "$code" -maxdepth 4 -name go.sum -not -path '*/node_modules/*' -not -path '*/vendor/*' | sort |
+  while read -r sum; do
+    module_dir=$(dirname "$sum")
+    [ -f "$module_dir/go.mod" ] || continue
+    repository=${module_dir#"$code"/}
+    top=${repository%%/*}
+    inside=${repository#"$top"}
+    key=$(sed -n 's/^module[[:space:]]*//p' "$module_dir/go.mod" | head -1 | tr -d '\r\n' | sha256sum | cut -c1-32)
+    # Made again when what the module depends on changes, or the Go it is built with.
+    state="$(sha256sum <"$sum" | cut -d' ' -f1) $(go env GOVERSION)"
+    if [ "$(cat "$cache/$key.state" 2>/dev/null)" = "$state" ] && [ -f "$cache/$key.tar" ]; then
+      echo "$repository: up to date"
+      continue
+    fi
+
+    # Built where a sandbox has it, since compiled packages are kept by where their
+    # source was: the repository at /workspace, the caches in their usual places.
+    find /workspace -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+    [ ! -d "$HOME/go/pkg/mod" ] || chmod -R u+w "$HOME/go/pkg/mod"
+    rm -rf "$HOME/go/pkg/mod" "$HOME/.cache/go-build"
+    tar -C "$code/$top" --exclude=.git -cf - . | tar -C /workspace -xf -
+    (
+      cd "/workspace$inside"
+      go mod download && go build ./... && go vet ./... >/dev/null 2>&1 || true
+    ) || true
+    if [ -d "$HOME/go/pkg/mod" ] && [ -d "$HOME/.cache/go-build" ]; then
+      tar -C "$HOME" -cf "$cache/$key.tar.new" go/pkg/mod .cache/go-build
+      mv "$cache/$key.tar.new" "$cache/$key.tar"
+      echo "$state" >"$cache/$key.state"
+      echo "$repository: filled, $(du -sh "$cache/$key.tar" | cut -f1)"
+    else
+      echo "$repository: nothing to keep"
+    fi
+  done

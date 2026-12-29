@@ -125,6 +125,15 @@ case $memory in
   *Ki | *M | *K | *k) reserved=$memory ;;
 esac
 
+# A build cache every sandbox reads from, where the cluster has one (up.sh).
+cache_mount="" cache_volume=""
+if [ -n "${GOOSE_SANDBOX_CACHE_CLAIM:-}" ]; then
+  cache_mount="
+        - {name: cache, mountPath: /cache, readOnly: true}"
+  cache_volume="
+    - {name: cache, persistentVolumeClaim: {claimName: $GOOSE_SANDBOX_CACHE_CLAIM, readOnly: true}}"
+fi
+
 k create -f - >/dev/null <<POD
 apiVersion: v1
 kind: Pod
@@ -181,11 +190,11 @@ spec:
       volumeMounts:
         - {name: workspace, mountPath: /workspace}
         - {name: home, mountPath: /home/goose}
-        - {name: tmp, mountPath: /tmp}
+        - {name: tmp, mountPath: /tmp}$cache_mount
   volumes:
     - {name: workspace, emptyDir: {sizeLimit: ${GOOSE_SANDBOX_WORKSPACE_SIZE:-2Gi}}}
     - {name: home, emptyDir: {sizeLimit: 6Gi}}
-    - {name: tmp, emptyDir: {sizeLimit: 4Gi}}
+    - {name: tmp, emptyDir: {sizeLimit: 4Gi}}$cache_volume
 POD
 k wait --for=condition=Ready "pod/$name" --timeout=180s >/dev/null
 

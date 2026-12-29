@@ -27,7 +27,7 @@ ENV PATH=/usr/local/go/bin:/usr/local/cargo/bin:$PATH \
     GOPROXY=https://proxy.golang.org
 RUN npm install -g @anthropic-ai/claude-code @agentclientprotocol/claude-agent-acp \
  && npm cache clean --force
-COPY goose-sandbox-entry /usr/local/bin/goose-sandbox-entry
+COPY goose-sandbox-entry goose-cache-fill /usr/local/bin/
 # The router by name suits Docker; the Kubernetes launcher replaces these with its address.
 ENV GOOSE_SANDBOX_ROUTER_URL=http://goose-router:8080 \
     HTTPS_PROXY=http://goose-router:8081 \

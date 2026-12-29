@@ -12,6 +12,14 @@ fi
 # work in a directory like that unless told it is safe.
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'
 
+# Where a build cache is mounted, the agent starts with what its workspace's Go modules
+# were last built from (goose-cache-fill), not with nothing.
+if [ -d /cache/go ]; then
+  find /workspace -maxdepth 3 -name go.mod 2>/dev/null | head -8 | while read -r mod; do
+    key=$(sed -n 's/^module[[:space:]]*//p' "$mod" | head -1 | tr -d '\r\n' | sha256sum | cut -c1-32)
+    [ ! -f "/cache/go/$key.tar" ] || tar -C "$HOME" -xf "/cache/go/$key.tar" 2>/dev/null || true
+  done
+fi
 # Lets the pod's own process see when the agent is gone (see the Kubernetes launcher).
 echo $$ >/tmp/.goose-sandbox-agent 2>/dev/null || true
 # Unquoted on purpose: the command may carry arguments.
