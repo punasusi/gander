@@ -6,7 +6,10 @@
 # The cluster is always named explicitly; this script never uses the default context.
 #   GOOSE_SANDBOX_KUBECONFIG    kubeconfig file (default: ~/.config/goose-sandbox/kubeconfig)
 #   GOOSE_SANDBOX_KUBE_CONTEXT  context in it (default: k3d-goose-sandbox)
-#   GOOSE_SANDBOX_CONFIG_DIR    holds router.toml and secrets/ (default: ~/.config/goose-sandbox)
+#   GOOSE_SANDBOX_CONFIG_DIR    holds router.toml (default: ~/.config/goose-sandbox)
+#   GOOSE_SANDBOX_SECRETS_FROM_FILES  1: for a throwaway cluster, make the Secrets from
+#                               plain files in <config>/secrets. Otherwise they must be in
+#                               the cluster already (SECRETS.md) and are only checked.
 #   GOOSE_SANDBOX_K3D_CLUSTER   if set, images are imported into this k3d cluster
 #   GOOSE_SANDBOX_REGISTRY      take images from here instead of building them, such as
 #                               ghcr.io/OWNER (see .github/workflows/sandbox-images.yml)
@@ -21,8 +24,8 @@
 #                               whatever keeps the code up to date; it must run on that node
 #   GOOSE_SANDBOX_PUSH_FORKS    hosts where the parent pushes to a fork, as goose-push's
 #                               GOOSE_PUSH_FORKS: `host=owner`, space separated
-#   GOOSE_SANDBOX_CLIENT_NAMESPACE  may call the parent's ACP server, and gets a copy of
-#                               its key as the Secret `goose-serve`
+#   GOOSE_SANDBOX_CLIENT_NAMESPACE  may call the parent's ACP server; it needs the
+#                               server's key as a Secret `goose-serve` of its own
 #   GOOSE_SANDBOX_CLIENT_SERVICE_ACCOUNT  in that namespace, may also open a shell in the
 #                               parent pod (kubectl exec)
 set -euo pipefail
@@ -81,26 +84,46 @@ manifest "$here/spawner.yaml" | k apply -f - >/dev/null
 k -n goose-spawner rollout restart deployment/goose-spawner >/dev/null
 k -n goose-router create configmap goose-router-config --from-file=router.toml="$config/router.toml" \
   --dry-run=client -o yaml | k apply -f - >/dev/null
-# Made once and kept: the router's certificate authority has to stay the same across
-# restarts for running sandboxes to go on trusting it.
-if [ ! -s "$config/secrets/router-authority-key" ]; then
-  (umask 077 && new_authority_key >"$config/secrets/router-authority-key")
-fi
-k -n goose-router create secret generic goose-router-secrets --from-file="$config/secrets" \
-  --dry-run=client -o yaml | k apply -f - >/dev/null
-
-# The key callers of the parent's ACP server must show. The parent pod holds it too, as
-# it must; it opens nothing but that server.
-[ -s "$config/serve-key" ] || (umask 077 && openssl rand -hex 32 >"$config/serve-key")
-serve_secret() {
-  k -n "$1" create secret generic goose-serve \
-    --from-literal=GOOSE_SERVER__SECRET_KEY="$(cat "$config/serve-key")" \
+client=${GOOSE_SANDBOX_CLIENT_NAMESPACE:-}
+if [ "${GOOSE_SANDBOX_SECRETS_FROM_FILES:-}" = 1 ]; then
+  # For a throwaway cluster only: the Secrets are made from plain files in the config
+  # folder, and the two keys that are this deployment's own are made up on first use.
+  if [ ! -s "$config/secrets/router-authority-key" ]; then
+    (umask 077 && new_authority_key >"$config/secrets/router-authority-key")
+  fi
+  k -n goose-router create secret generic goose-router-secrets --from-file="$config/secrets" \
     --dry-run=client -o yaml | k apply -f - >/dev/null
-}
-serve_secret goose-parent
+  [ -s "$config/serve-key" ] || (umask 077 && openssl rand -hex 32 >"$config/serve-key")
+  for namespace in goose-parent $client; do
+    k -n "$namespace" create secret generic goose-serve \
+      --from-literal=GOOSE_SERVER__SECRET_KEY="$(cat "$config/serve-key")" \
+      --dry-run=client -o yaml | k apply -f - >/dev/null
+  done
+else
+  # Secrets are someone else's to put in the cluster, from wherever they are kept safe.
+  # This only checks that what the configuration refers to is there.
+  missing=()
+  need() { # need <namespace> <secret> <key>...
+    local namespace=$1 name=$2 keys key
+    shift 2
+    keys=$(k -n "$namespace" get secret "$name" -o json 2>/dev/null | jq -r '.data // {} | keys[]')
+    for key in "$@"; do
+      grep -qxF -- "$key" <<<"$keys" || missing+=("$namespace/$name: $key")
+    done
+  }
+  mapfile -t wanted < <(grep -v '^ *#' "$config/router.toml" | grep -o '"/secrets/[^"]*"' | tr -d '"' | sed 's#^/secrets/##' | sort -u)
+  need goose-router goose-router-secrets "${wanted[@]}"
+  need goose-parent goose-serve GOOSE_SERVER__SECRET_KEY
+  [ -z "$client" ] || need "$client" goose-serve GOOSE_SERVER__SECRET_KEY
+  if [ "${#missing[@]}" -gt 0 ]; then
+    echo "These secrets are not in the cluster (Secret: key). The namespaces exist now;" >&2
+    echo "create them and run this again. See sandbox/k8s/SECRETS.md." >&2
+    printf '  %s\n' "${missing[@]}" >&2
+    exit 1
+  fi
+fi
 client=${GOOSE_SANDBOX_CLIENT_NAMESPACE:-}
 if [ -n "$client" ]; then
-  serve_secret "$client"
   k apply -f - >/dev/null <<POLICY
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
