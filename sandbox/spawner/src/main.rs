@@ -44,6 +44,8 @@ struct Settings {
     router_namespace: String,
     router_service: String,
     max_workspace_bytes: u64,
+    /// The one node sandboxes run on, whatever its taints. Empty: any node.
+    node: String,
     /// Extra arguments for every kubectl call, such as a kubeconfig outside a cluster.
     kubectl_args: Vec<String>,
 }
@@ -72,6 +74,7 @@ impl Settings {
             router_namespace: setting("GOOSE_SPAWNER_ROUTER_NAMESPACE", "goose-router"),
             router_service: setting("GOOSE_SPAWNER_ROUTER_SERVICE", "goose-router"),
             max_workspace_bytes: number("GOOSE_SPAWNER_MAX_WORKSPACE_BYTES", "1073741824")?,
+            node: setting("GOOSE_SPAWNER_NODE", ""),
             kubectl_args: setting("GOOSE_SPAWNER_KUBECTL_ARGS", "")
                 .split_whitespace()
                 .map(str::to_string)
@@ -152,7 +155,7 @@ fn pod(settings: &Settings, id: &str, router: IpAddr) -> serde_json::Value {
         while [ ! -s /tmp/.goose-sandbox-agent ] && [ $n -lt 300 ]; do sleep 1; n=$((n + 1)); done\n\
         while kill -0 \"$(cat /tmp/.goose-sandbox-agent 2>/dev/null)\" 2>/dev/null; do sleep 5; done\n\
         sleep 60\n";
-    json!({
+    let mut pod = json!({
         "apiVersion": "v1",
         "kind": "Pod",
         "metadata": {"name": pod_name(id), "labels": {"app": "goose-sandbox"}},
@@ -209,7 +212,12 @@ fn pod(settings: &Settings, id: &str, router: IpAddr) -> serde_json::Value {
                 {"name": "tmp", "emptyDir": {"sizeLimit": "1Gi"}},
             ],
         },
-    })
+    });
+    if !settings.node.is_empty() {
+        pod["spec"]["nodeSelector"] = json!({"kubernetes.io/hostname": settings.node});
+        pod["spec"]["tolerations"] = json!([{"operator": "Exists"}]);
+    }
+    pod
 }
 
 async fn succeeded(mut command: Command, what: &str) -> Result<(), String> {
@@ -535,6 +543,20 @@ mod tests {
             let line = json!({"op": "delete", "id": id}).to_string();
             assert!(parse(&line).is_err(), "{id}");
         }
+    }
+
+    #[test]
+    fn the_pod_goes_to_the_named_node_only_when_one_is_named() {
+        let mut settings = Settings::from_env().unwrap();
+        let anywhere = pod(&settings, ID, "10.0.0.7".parse().unwrap());
+        assert!(anywhere["spec"].get("nodeSelector").is_none());
+        settings.node = "worker-2".to_string();
+        let pinned = pod(&settings, ID, "10.0.0.7".parse().unwrap());
+        assert_eq!(
+            pinned["spec"]["nodeSelector"]["kubernetes.io/hostname"],
+            "worker-2"
+        );
+        assert_eq!(pinned["spec"]["tolerations"][0]["operator"], "Exists");
     }
 
     #[test]

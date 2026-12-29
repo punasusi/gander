@@ -11,6 +11,10 @@
 #   GOOSE_SANDBOX_REGISTRY      take images from here instead of building them, such as
 #                               ghcr.io/OWNER (see .github/workflows/sandbox-images.yml)
 #   GOOSE_SANDBOX_TAG           image tag to deploy from the registry (default: latest)
+#   GOOSE_SANDBOX_NODE          run everything, sandboxes included, on this node only,
+#                               whatever its taints
+#   GOOSE_SANDBOX_CODE_SIZE     make the code volume `goose-code` at this size, such as
+#                               20Gi, if it does not exist; something else fills it
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 config=${GOOSE_SANDBOX_CONFIG_DIR:-$HOME/.config/goose-sandbox}
@@ -22,13 +26,18 @@ k() { kubectl --kubeconfig "$kubeconfig" --context "$context" "$@"; }
 
 registry=${GOOSE_SANDBOX_REGISTRY:-}
 tag=${GOOSE_SANDBOX_TAG:-latest}
-# The manifests name local images; with a registry they are pointed there.
+node=${GOOSE_SANDBOX_NODE:-}
+# The manifests name local images and no node; with a registry or a node they are
+# pointed there.
 manifest() {
-  if [ -n "$registry" ]; then
-    sed -E "s#(goose-(sandbox-router|sandbox-spawner|sandbox-claude|parent)):latest#$registry/\\1:$tag#" "$1"
-  else
-    cat "$1"
-  fi
+  local images=() placement=()
+  [ -z "$registry" ] ||
+    images=(-e "s#(goose-(sandbox-router|sandbox-spawner|sandbox-claude|parent)):latest#$registry/\\1:$tag#")
+  [ -z "$node" ] || placement=(
+    -e "s#^    spec:\$#&\n      nodeSelector: {kubernetes.io/hostname: $node}\n      tolerations: [{operator: Exists}]#"
+    -e "s#^( *)- \\{name: GOOSE_SPAWNER_IMAGE,.*#&\n\\1- {name: GOOSE_SPAWNER_NODE, value: \"$node\"}#"
+  )
+  sed -E -e '' "${images[@]}" "${placement[@]}" "$1"
 }
 
 if [ -z "$registry" ]; then
@@ -84,8 +93,18 @@ if [ -n "${GOOSE_SANDBOX_K3D_CLUSTER:-}" ] &&
   k -n goose-parent rollout restart deployment/goose-parent >/dev/null
   k -n goose-parent rollout status deployment/goose-parent --timeout=120s >/dev/null
 elif [ -n "$registry" ]; then
-  # Elsewhere the claim `goose-code` must exist.
+  # Elsewhere the claim `goose-code` must exist, or is made here empty.
   k apply -f "$here/parent-netpol.yaml" >/dev/null
+  if [ -n "${GOOSE_SANDBOX_CODE_SIZE:-}" ] && ! k -n goose-parent get pvc goose-code >/dev/null 2>&1; then
+    k apply -f - >/dev/null <<PVC
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: goose-code, namespace: goose-parent}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: $GOOSE_SANDBOX_CODE_SIZE}}
+PVC
+  fi
   manifest "$here/parent.yaml" | k apply -f - >/dev/null
 fi
 

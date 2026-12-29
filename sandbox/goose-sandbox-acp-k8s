@@ -110,6 +110,13 @@ k delete pod --selector app=goose-sandbox --field-selector status.phase=Failed \
 router_ip=$(kube --namespace goose-router get service goose-router -o jsonpath='{.spec.clusterIP}')
 router="http://$router_ip:8080"
 
+# The one node sandboxes run on, whatever its taints, if one is named.
+placement=
+if [ -n "${GOOSE_SANDBOX_NODE:-}" ]; then
+  placement="nodeSelector: {kubernetes.io/hostname: $GOOSE_SANDBOX_NODE}
+  tolerations: [{operator: Exists}]"
+fi
+
 k create -f - >/dev/null <<POD
 apiVersion: v1
 kind: Pod
@@ -121,6 +128,7 @@ spec:
   activeDeadlineSeconds: ${GOOSE_SANDBOX_DEADLINE:-14400}
   automountServiceAccountToken: false
   enableServiceLinks: false
+  $placement
   securityContext:
     runAsNonRoot: true
     runAsUser: 1000
