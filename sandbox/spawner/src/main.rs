@@ -46,6 +46,9 @@ struct Settings {
     max_workspace_bytes: u64,
     /// The one node sandboxes run on, whatever its taints. Empty: any node.
     node: String,
+    /// A volume claim in the sandboxes' namespace that every sandbox gets read-only at
+    /// /cache. Empty: none.
+    cache_claim: String,
     /// Extra arguments for every kubectl call, such as a kubeconfig outside a cluster.
     kubectl_args: Vec<String>,
 }
@@ -75,6 +78,7 @@ impl Settings {
             router_service: setting("GOOSE_SPAWNER_ROUTER_SERVICE", "goose-router"),
             max_workspace_bytes: number("GOOSE_SPAWNER_MAX_WORKSPACE_BYTES", "1073741824")?,
             node: setting("GOOSE_SPAWNER_NODE", ""),
+            cache_claim: setting("GOOSE_SPAWNER_CACHE_CLAIM", ""),
             kubectl_args: setting("GOOSE_SPAWNER_KUBECTL_ARGS", "")
                 .split_whitespace()
                 .map(str::to_string)
@@ -231,6 +235,19 @@ fn pod(settings: &Settings, id: &str, router: IpAddr) -> serde_json::Value {
     if !settings.node.is_empty() {
         pod["spec"]["nodeSelector"] = json!({"kubernetes.io/hostname": settings.node});
         pod["spec"]["tolerations"] = json!([{"operator": "Exists"}]);
+    }
+    if !settings.cache_claim.is_empty() {
+        let volume = json!({
+            "name": "cache",
+            "persistentVolumeClaim": {"claimName": settings.cache_claim, "readOnly": true},
+        });
+        let mount = json!({"name": "cache", "mountPath": "/cache", "readOnly": true});
+        if let Some(volumes) = pod["spec"]["volumes"].as_array_mut() {
+            volumes.push(volume);
+        }
+        if let Some(mounts) = pod["spec"]["containers"][0]["volumeMounts"].as_array_mut() {
+            mounts.push(mount);
+        }
     }
     pod
 }
@@ -580,6 +597,21 @@ mod tests {
             "worker-2"
         );
         assert_eq!(pinned["spec"]["tolerations"][0]["operator"], "Exists");
+    }
+
+    #[test]
+    fn the_pod_reads_the_build_cache_where_there_is_one() {
+        let mut settings = Settings::from_env().unwrap();
+        let without = pod(&settings, ID, "10.0.0.7".parse().unwrap());
+        assert_eq!(without["spec"]["volumes"].as_array().unwrap().len(), 3);
+        settings.cache_claim = "build-cache".to_string();
+        let with = pod(&settings, ID, "10.0.0.7".parse().unwrap());
+        let volume = &with["spec"]["volumes"][3];
+        assert_eq!(volume["persistentVolumeClaim"]["claimName"], "build-cache");
+        assert_eq!(volume["persistentVolumeClaim"]["readOnly"], true);
+        let mount = &with["spec"]["containers"][0]["volumeMounts"][3];
+        assert_eq!(mount["mountPath"], "/cache");
+        assert_eq!(mount["readOnly"], true);
     }
 
     #[test]

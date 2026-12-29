@@ -116,8 +116,8 @@ fn jsonrpc_calls(body: &[u8]) -> String {
             calls.join(", ")
         }
         Ok(request) if request.get("method").is_some() => call(&request),
-        // An answer to something the upstream asked, or a notification's reply.
-        Ok(_) => "no method".into(),
+        // The client answering something the upstream asked of it.
+        Ok(_) => "answer".into(),
         Err(_) => "not JSON".into(),
     }
 }
