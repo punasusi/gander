@@ -457,9 +457,18 @@ impl Refusal {
 }
 
 /// A path that could mean something else upstream than it does to the rules is refused.
+/// An escaped character is let through where it is an ordinary one written the long way,
+/// as Go's module proxy has `%21` for `!`; an escaped slash, dot, backslash or percent
+/// sign could change where the path leads, and is not.
 fn is_plain(path: &str) -> bool {
-    !path.contains("//")
-        && !path.contains('%')
+    let escapes_are_plain = path.split('%').skip(1).all(|after| {
+        after
+            .get(..2)
+            .and_then(|digits| u8::from_str_radix(digits, 16).ok())
+            .is_some_and(|byte| byte.is_ascii_graphic() && !b"/\\.%".contains(&byte))
+    });
+    escapes_are_plain
+        && !path.contains("//")
         && !path.contains('\\')
         && !path
             .split('/')

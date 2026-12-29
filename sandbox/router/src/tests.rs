@@ -815,3 +815,21 @@ async fn routes_that_share_a_host_each_take_what_their_rules_allow() {
     let other = client.get("https://example.test/org/three.git/info/refs");
     assert_eq!(other.send().await.unwrap().status(), 403);
 }
+
+#[test]
+fn an_escaped_character_is_plain_unless_it_could_change_where_the_path_leads() {
+    assert!(is_plain("/github.com/%21masterminds/goutils/@v/v1.1.1.mod"));
+    for path in [
+        "/a/%2e%2e/b",
+        "/a%2Fb",
+        "/a%5cb",
+        "/a%252e",
+        "/a%0ab",
+        "/a%",
+        "/a%2",
+        "/a%zz",
+        "/a%e2",
+    ] {
+        assert!(!is_plain(path), "{path}");
+    }
+}
