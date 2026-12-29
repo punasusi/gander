@@ -833,3 +833,54 @@ fn an_escaped_character_is_plain_unless_it_could_change_where_the_path_leads() {
         assert!(!is_plain(path), "{path}");
     }
 }
+
+#[test]
+fn the_log_names_what_a_jsonrpc_request_calls_and_nothing_of_its_arguments() {
+    let call = br#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"list_tasks","arguments":{"query":"private words"}}}"#;
+    assert_eq!(jsonrpc_calls(call), "tools/call list_tasks");
+    assert_eq!(
+        jsonrpc_calls(br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#),
+        "tools/list"
+    );
+    assert_eq!(
+        jsonrpc_calls(
+            br#"[{"method":"initialize"},{"method":"tools/call","params":{"name":"a"}}]"#
+        ),
+        "initialize, tools/call a"
+    );
+    assert_eq!(
+        jsonrpc_calls(br#"{"jsonrpc":"2.0","id":1,"result":{}}"#),
+        "no method"
+    );
+    assert_eq!(jsonrpc_calls(b"private words"), "not JSON");
+}
+
+#[tokio::test]
+async fn a_request_read_for_the_log_arrives_upstream_whole() {
+    let upstream = serve(axum::Router::new().fallback(upstream)).await;
+    let config: Config = toml::from_str(&format!(
+        r#"
+        listen = "127.0.0.1:0"
+        [[route]]
+        name = "tools"
+        prefix = "/tools"
+        upstream = "http://{upstream}/mcp"
+        allow = [{{ methods = ["POST"], path_prefix = "/" }}]
+        log_jsonrpc_calls = true
+        "#
+    ))
+    .unwrap();
+    let address = serve(app(super::router(config).unwrap(), Audience::Sandbox)).await;
+    let body = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_tasks"}}"#;
+    let seen: serde_json::Value = client()
+        .post(format!("http://{address}/tools"))
+        .body(body.to_vec())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(seen["body_bytes"], body.len());
+    assert_eq!(seen["path"], "/mcp");
+}

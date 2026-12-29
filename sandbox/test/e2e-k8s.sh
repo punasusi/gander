@@ -136,12 +136,12 @@ if start_sandbox iso; then
 
   if $live; then
     echo "fetching through the proxy (needs the example config's github route)"
-    fetch() { in_sandbox iso ". /dev/null; ca=\$HOME/router-ca.pem; export GIT_SSL_CAINFO=\$ca CURL_CA_BUNDLE=\$ca; $1"; }
+    fetch() { in_sandbox iso ". /dev/null; ca=\$HOME/router-ca.pem; export GIT_SSL_CAINFO=\$ca CURL_CA_BUNDLE=\$ca SSL_CERT_FILE=\$ca; $1"; }
     fcode() { fetch "curl -s -m 10 -o /dev/null -w '%{http_code}' $* 2>/dev/null; true" | tail -c 3; }
     check "clone from an allowed host" README "$(fetch 'cd /tmp && git clone -q --depth 1 https://github.com/octocat/Hello-World.git hw >/dev/null 2>&1; ls hw' | tail -1)"
     check "push to it is refused" 403 "$(fcode -X POST https://github.com/octocat/Hello-World.git/git-receive-pack)"
     check "fetches a Go module through the proxy (needs the example config's Go routes)" ok \
-      "$(fetch 'cd /tmp && mkdir -p gomod && cd gomod && go mod init example.test/x >/dev/null 2>&1 && go get golang.org/x/text@v0.14.0 >/dev/null 2>&1 && echo ok' | tail -1)"
+      "$(fetch 'cd /tmp && mkdir -p gomod && cd gomod && go mod init example.test/x >/dev/null 2>&1 && go get github.com/BurntSushi/toml@v1.3.2 >/dev/null 2>&1 && echo ok' | tail -1)"
     check "an unlisted host is refused" 000 "$(fcode https://example.com)"
     check "going around the proxy fails" 000 "$(fcode --noproxy "'*'" https://github.com/)"
   fi
@@ -196,6 +196,10 @@ fi
 
 echo "limits"
 if start_sandbox mem GOOSE_SANDBOX_MEMORY=600Mi; then
+  # A build's test binaries: the node removes a pod that outgrows its temporary space.
+  in_sandbox mem 'dd if=/dev/zero of=/tmp/big bs=1M count=2048 2>/dev/null' >/dev/null; sleep 40
+  check "holds 2Gi of temporary files" Running "$(admin -n goose-sandbox get pod goose-sandbox-mem -o jsonpath='{.status.phase}' 2>/dev/null)"
+  in_sandbox mem 'rm -f /tmp/big' >/dev/null
   check "memory limit is set on the pod" 600Mi "$(admin -n goose-sandbox get pod goose-sandbox-mem -o jsonpath='{.spec.containers[0].resources.limits.memory}')"
   in_sandbox mem 'node -e "const a=[];for(let i=0;i<800;i++)a.push(Buffer.alloc(1048576,1))"' >/dev/null
   check "a sandbox over its memory limit is stopped and removed" yes "$(pod_gone mem 60)"
@@ -280,12 +284,36 @@ if admin -n goose-parent get deployment goose-parent >/dev/null 2>&1; then
   check "a push goes to the fork where a host has one" "https://git.example.test/bot/repo.git https://github.com/org/repo.git" \
     "$(in_parent 'cd /tmp && rm -rf e2e-fork && git init -q e2e-fork && cd e2e-fork && git checkout -q -b w && export GOOSE_PUSH_FORKS="git.example.test=bot" \
       && git config goose.pushurl https://git.example.test/org/repo.git && a=$(goose-push -n) && git config goose.pushurl https://github.com/org/repo.git && echo "$a $(goose-push -n)"')"
+  # Where the configuration has a push route that allows new branches only, a push that
+  # would move a branch is refused by the router, before anything reaches the host.
+  guarded=$(python3 - "$config/router.toml" <<'ROUTE'
+import sys, tomllib
+for route in tomllib.load(open(sys.argv[1], "rb")).get("route", []):
+    for rule in route.get("allow", []):
+        if route.get("for") == "parent" and route.get("host") and "push" in rule:
+            print("https://" + route["host"] + rule["path_prefix"])
+            sys.exit()
+ROUTE
+  )
+  if [ -n "$guarded" ]; then
+    move="1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 refs/heads/main"
+    check "a push that would move a branch is refused" 403 "$(in_parent "curl -s -o /tmp/e2e-ca.pem \$GOOSE_ROUTER_URL/ca.pem; \
+      printf '%04x%s\\0report-status\\n0000' $((${#move} + 19)) '$move' | curl -s -m 10 -o /dev/null -w '%{http_code}' \
+      --proxy \$GOOSE_ROUTER_PROXY --cacert /tmp/e2e-ca.pem -X POST --data-binary @- $guarded" | tail -c 3)"
+  fi
   # A process whose parent is gone lands on the pod's first process, which must collect it.
   in_parent '(sleep 1 &) ; true' >/dev/null; sleep 3
   check "finished processes are collected" 0 "$(in_parent 'grep -l "^State:.Z" /proc/[0-9]*/status 2>/dev/null | wc -l')"
   check "holds no service account token" none "$(in_parent 'ls /var/run/secrets/kubernetes.io/serviceaccount/token 2>/dev/null || echo none')"
   check "cannot reach the Kubernetes API" 000 "$(pcode https://kubernetes.default.svc/version)"
   check "cannot write to the code volume" no "$(in_parent '(touch /code/.e2e 2>/dev/null && echo yes) || echo no')"
+
+  if $disruptive && [ -n "$(admin -n goose-parent get pvc goose-workspace -o name 2>/dev/null)" ]; then
+    in_parent 'echo kept > /workspace/.e2e-kept'
+    admin -n goose-parent rollout restart deployment/goose-parent >/dev/null
+    admin -n goose-parent rollout status deployment/goose-parent --timeout=180s >/dev/null
+    check "working copies outlast the parent pod" kept "$(in_parent 'cat /workspace/.e2e-kept; rm -f /workspace/.e2e-kept')"
+  fi
 
   echo "spawner"
   # One request to the spawner from the parent pod; prints the answer line.

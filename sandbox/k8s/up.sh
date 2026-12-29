@@ -16,10 +16,17 @@
 #   GOOSE_SANDBOX_TAG           image tag to deploy from the registry (default: latest)
 #   GOOSE_SANDBOX_NODE          run everything, sandboxes included, on this node only,
 #                               whatever its taints
+#   GOOSE_SANDBOX_ONLY          `router` or `spawner`: update that one alone, from the
+#                               registry, and leave the parent running. For a change
+#                               to the router's configuration or image, or to the
+#                               spawner's or the sandbox's image.
 #   GOOSE_SANDBOX_FORCE         1: deploy although work is going on. A deploy restarts the
 #                               router and spawner, and the parent when its image or
-#                               settings change, which ends running tasks and empties
-#                               the parent's /workspace.
+#                               settings change, which ends running tasks and, unless
+#                               /workspace is a volume, empties it.
+#   GOOSE_SANDBOX_WORKSPACE_SIZE  keep the parent's /workspace on a volume of this size,
+#                               such as 50Gi, from the default storage class, so that
+#                               working copies and sessions outlast the parent pod
 #   GOOSE_SANDBOX_MAX           how many sandboxes may run at once (default: 10). The quota
 #                               allows that many at their full limits.
 #   GOOSE_SANDBOX_CODE_SIZE     make the code volume `goose-code` at this size, such as
@@ -30,6 +37,8 @@
 #                               whatever keeps the code up to date; it must run on that node
 #   GOOSE_SANDBOX_PUSH_FORKS    hosts where the parent pushes to a fork, as goose-push's
 #                               GOOSE_PUSH_FORKS: `host=owner`, space separated
+#   GOOSE_SANDBOX_CLIENT_BUSY_SELECTOR  pods in the client namespace with these labels,
+#                               such as `job=coding`, are work a deploy would end
 #   GOOSE_SANDBOX_CLIENT_NAMESPACE  may call the parent's ACP server; it needs the
 #                               server's key as a Secret `goose-serve` of its own
 #   GOOSE_SANDBOX_CLIENT_SERVICE_ACCOUNT  in that namespace, may also open a shell in the
@@ -43,18 +52,39 @@ k() { kubectl --kubeconfig "$kubeconfig" --context "$context" "$@"; }
 
 [ -f "$config/router.toml" ] || { echo "missing $config/router.toml" >&2; exit 1; }
 
-# Work that a deploy would cut short: sandboxes, model calls by the parent in the last
-# five minutes (a session on its ACP server shows as nothing else), and working copies
-# changed in the last half hour.
+only=${GOOSE_SANDBOX_ONLY:-}
+case $only in
+  "" | router | spawner) ;;
+  *) echo "GOOSE_SANDBOX_ONLY is router or spawner, not '$only'" >&2; exit 1 ;;
+esac
+
+# Work that a deploy would cut short: sandboxes; the parent talking to its model or
+# writing to its sessions in the last five minutes, which is all that shows of a session
+# on its ACP server; and working copies changed in the last half hour. A session that
+# sits idle for longer than that between two prompts is not seen.
+# Restarting the spawner alone only matters to sandboxes; the router alone, to them and
+# to a parent in mid-conversation.
 if [ "${GOOSE_SANDBOX_FORCE:-}" != 1 ] && k -n goose-parent get deployment goose-parent >/dev/null 2>&1; then
   busy=()
   sandboxes=$(k -n goose-sandbox get pods --field-selector=status.phase=Running --no-headers 2>/dev/null | wc -l)
   [ "$sandboxes" -eq 0 ] || busy+=("$sandboxes sandbox(es) running")
-  calls=$(k -n goose-router logs deployment/goose-router --since=5m 2>/dev/null | grep -c '"route":"gateway"' || true)
-  [ "$calls" -eq 0 ] || busy+=("$calls model call(s) by the parent in the last five minutes")
-  recent=$(k -n goose-parent exec deployment/goose-parent -c goose -- \
-    find /workspace -mindepth 1 -maxdepth 1 -mmin -30 2>/dev/null | tr '\n' ' ' || true)
-  [ -z "$recent" ] || busy+=("working copies changed in the last half hour: $recent")
+  if [ "$only" != spawner ]; then
+    calls=$(k -n goose-router logs deployment/goose-router --since=5m 2>/dev/null | grep -c '"route":"gateway"' || true)
+    [ "$calls" -eq 0 ] || busy+=("$calls model call(s) by the parent in the last five minutes")
+    sessions=$(k -n goose-parent exec deployment/goose-parent -c serve -- \
+      sh -c 'find "${XDG_DATA_HOME:-$HOME/.local/share}/goose/sessions" -type f -mmin -5 2>/dev/null | wc -l' 2>/dev/null || true)
+    [ "${sessions:-0}" -eq 0 ] || busy+=("a session on the parent's ACP server was active in the last five minutes")
+  fi
+  if [ -n "${GOOSE_SANDBOX_CLIENT_BUSY_SELECTOR:-}" ] && [ -n "${GOOSE_SANDBOX_CLIENT_NAMESPACE:-}" ]; then
+    jobs=$(k -n "$GOOSE_SANDBOX_CLIENT_NAMESPACE" get pods -l "$GOOSE_SANDBOX_CLIENT_BUSY_SELECTOR" \
+      --field-selector=status.phase=Running --no-headers 2>/dev/null | wc -l)
+    [ "$jobs" -eq 0 ] || busy+=("$jobs job(s) of the client running")
+  fi
+  if [ -z "$only" ]; then
+    recent=$(k -n goose-parent exec deployment/goose-parent -c goose -- \
+      find /workspace -mindepth 1 -maxdepth 1 -not -name '.*' -mmin -30 2>/dev/null | tr '\n' ' ' || true)
+    [ -z "$recent" ] || busy+=("working copies changed in the last half hour: $recent")
+  fi
   if [ "${#busy[@]}" -gt 0 ]; then
     echo "The parent goose looks busy; deploying now would end that work:" >&2
     printf '  %s\n' "${busy[@]}" >&2
@@ -76,13 +106,35 @@ manifest() {
     -e "s#^    spec:\$#&\n      nodeSelector: {kubernetes.io/hostname: $node}\n      tolerations: [{operator: Exists}]#"
     -e "s#^( *)- \\{name: GOOSE_SPAWNER_IMAGE,.*#&\n\\1- {name: GOOSE_SPAWNER_NODE, value: \"$node\"}#"
   )
-  local most=${GOOSE_SANDBOX_MAX:-10}
+  local most=${GOOSE_SANDBOX_MAX:-10} workspace=()
+  [ -z "${GOOSE_SANDBOX_WORKSPACE_SIZE:-}" ] || workspace=(
+    -e "s#\\{name: workspace, emptyDir: .*#{name: workspace, persistentVolumeClaim: {claimName: goose-workspace}}#"
+    # Its sessions go there too, so that a client can load one again after a restart.
+    -e "s#^( *)- \\{name: HOME, value: /home/goose\\}#&\n\\1- {name: XDG_DATA_HOME, value: /workspace/.goose}#"
+  )
   sed -E -e "s#^(    pods: )\"10\"#\\1\"$most\"#" -e "s#^(    limits\\.cpu: )\"20\"#\\1\"$((most * 2))\"#" \
     -e "s#^(    limits\\.memory: )40Gi#\\1$((most * 4))Gi#" \
     -e "s#^(    limits\\.ephemeral-storage: )120Gi#\\1$((most * 12))Gi#" \
     -e "s#(name: GOOSE_PUSH_FORKS, value: )\"\"#\\1\"${GOOSE_SANDBOX_PUSH_FORKS:-}\"#" \
-    "${images[@]}" "${placement[@]}" "$1"
+    "${images[@]}" "${placement[@]}" "${workspace[@]}" "$1"
 }
+
+if [ -n "$only" ]; then
+  [ -n "$registry" ] || { echo "GOOSE_SANDBOX_ONLY needs GOOSE_SANDBOX_REGISTRY" >&2; exit 1; }
+  if [ "$only" = router ]; then
+    k -n goose-router create configmap goose-router-config --from-file=router.toml="$config/router.toml" \
+      --dry-run=client -o yaml | k apply -f - >/dev/null
+    # The file holds more than the router; only its Deployment is taken from it.
+    manifest "$here/router.yaml" | awk -v RS='\n---\n' -v ORS='\n---\n' '/\nkind: Deployment\n/' | k apply -f - >/dev/null
+  else
+    # The quota goes with the spawner: it counts what the spawner's sandboxes may use.
+    manifest "$here/router.yaml" | awk -v RS='\n---\n' -v ORS='\n---\n' '/\nkind: ResourceQuota\n/' | k apply -f - >/dev/null
+    manifest "$here/spawner.yaml" | k apply -f - >/dev/null
+  fi
+  k -n "goose-$only" rollout restart "deployment/goose-$only" >/dev/null
+  k -n "goose-$only" rollout status "deployment/goose-$only" --timeout=180s
+  exit 0
+fi
 
 if [ -z "$registry" ]; then
   (cd "$here/../router" && cargo build --release --quiet)
@@ -251,6 +303,16 @@ metadata: {name: goose-code, namespace: goose-parent}
 spec:
   accessModes: [ReadWriteOnce]
   resources: {requests: {storage: $GOOSE_SANDBOX_CODE_SIZE}}
+PVC
+  fi
+  if [ -n "${GOOSE_SANDBOX_WORKSPACE_SIZE:-}" ] && ! k -n goose-parent get pvc goose-workspace >/dev/null 2>&1; then
+    k apply -f - >/dev/null <<PVC
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: goose-workspace, namespace: goose-parent}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: $GOOSE_SANDBOX_WORKSPACE_SIZE}}
 PVC
   fi
   manifest "$here/parent.yaml" | k apply -f - >/dev/null

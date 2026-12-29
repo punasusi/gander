@@ -87,7 +87,44 @@ struct Route {
     inject: Vec<Inject>,
     #[serde(default)]
     limit: Limit,
+    /// For an upstream spoken to in JSON-RPC, as an MCP server is: the log says which
+    /// method each request called, and for a tool call which tool. Nothing else of the
+    /// request is logged, as its arguments may be anything.
+    #[serde(default)]
+    log_jsonrpc_calls: bool,
 }
+
+/// More of a request than this is not read to learn what it calls.
+const MAX_JSONRPC_REQUEST: usize = 1024 * 1024;
+
+/// What a JSON-RPC request calls, for the log: its method, with the tool's name for a
+/// tool call. Several requests sent as one are all named.
+fn jsonrpc_calls(body: &[u8]) -> String {
+    fn call(request: &serde_json::Value) -> String {
+        let text = |value: &serde_json::Value| -> String {
+            value.as_str().unwrap_or("?").chars().take(80).collect()
+        };
+        let method = text(&request["method"]);
+        match method.as_str() {
+            "tools/call" => format!("{method} {}", text(&request["params"]["name"])),
+            _ => method,
+        }
+    }
+    match serde_json::from_slice::<serde_json::Value>(body) {
+        Ok(serde_json::Value::Array(requests)) => {
+            let calls: Vec<String> = requests.iter().take(20).map(call).collect();
+            calls.join(", ")
+        }
+        Ok(request) if request.get("method").is_some() => call(&request),
+        // An answer to something the upstream asked, or a notification's reply.
+        Ok(_) => "no method".into(),
+        Err(_) => "not JSON".into(),
+    }
+}
+
+/// What a request called, kept with its response until the request is logged.
+#[derive(Clone)]
+struct Called(String);
 
 /// How many allowed requests a route forwards. A request over a limit is answered with
 /// 429 and never reaches the upstream. Counts are kept in memory and start again when
@@ -650,13 +687,32 @@ impl Router {
                 push.permits(update).map_err(refused)?;
             }
         }
+        let mut called = None;
+        if route.log_jsonrpc_calls && request.method == axum::http::Method::POST {
+            while read.len() <= MAX_JSONRPC_REQUEST {
+                match body.next().await {
+                    Some(Ok(more)) => read.extend_from_slice(&more),
+                    Some(Err(_)) => return Err(Refusal::Upstream("request ended early".into())),
+                    None => break,
+                }
+            }
+            called = Some(Called(if read.len() > MAX_JSONRPC_REQUEST {
+                "larger than is read".into()
+            } else {
+                jsonrpc_calls(&read)
+            }));
+        }
         self.usage
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take(route, client, Instant::now())
             .map_err(|limit| Refusal::Limited(route.name.clone(), limit))?;
 
-        let mut url = format!("{}{}", route.upstream().trim_end_matches('/'), rest);
+        // A request for the route's prefix itself goes to the upstream as it is written,
+        // without a slash added that the upstream may not know.
+        let at_the_prefix = rest == "/" && !request.uri.path().ends_with('/');
+        let rest_upstream = if at_the_prefix { "" } else { rest.as_str() };
+        let mut url = format!("{}{rest_upstream}", route.upstream().trim_end_matches('/'));
         if let Some(query) = request.uri.query() {
             url.push('?');
             url.push_str(query);
@@ -705,14 +761,18 @@ impl Router {
             }
         }
         let body = Body::from_stream(upstream.bytes_stream().map_err(std::io::Error::other));
-        let response = response
+        let mut response = response
             .body(body)
             .map_err(|error| Refusal::Upstream(error.to_string()))?;
+        if let Some(called) = called {
+            response.extensions_mut().insert(called);
+        }
         Ok((route.name.clone(), response))
     }
 
     /// Answers one request and writes its line in the audit log: who asked for what, and
-    /// what happened. Never headers or bodies.
+    /// what happened. Never headers or bodies, but for what a route's `log_jsonrpc_calls`
+    /// takes from a body.
     async fn answer(
         &self,
         audience: Audience,
@@ -730,12 +790,29 @@ impl Router {
             Ok((route, response)) => (Some(route.clone()), response.status(), None),
             Err(refusal) => (None, refusal.status(), Some(refusal.reason())),
         };
-        audit(peer, host, &method, &path, route, status, refused);
+        let called = result
+            .as_ref()
+            .ok()
+            .and_then(|(_, response)| response.extensions().get::<Called>())
+            .map(|called| called.0.clone());
+        let outcome = Outcome {
+            status,
+            refused,
+            called,
+        };
+        audit(peer, host, &method, &path, route, outcome);
         match result {
             Ok((_, response)) => response,
             Err(refusal) => refused_response(refusal.status(), &refusal.reason()),
         }
     }
+}
+
+/// How a request ended, for its line in the log.
+struct Outcome {
+    status: StatusCode,
+    refused: Option<String>,
+    called: Option<String>,
 }
 
 fn audit(
@@ -744,8 +821,7 @@ fn audit(
     method: &str,
     path: &str,
     route: Option<String>,
-    status: StatusCode,
-    refused: Option<String>,
+    outcome: Outcome,
 ) {
     println!(
         "{}",
@@ -756,8 +832,9 @@ fn audit(
             "method": method,
             "path": path,
             "route": route,
-            "status": status.as_u16(),
-            "refused": refused,
+            "status": outcome.status.as_u16(),
+            "refused": outcome.refused,
+            "called": outcome.called,
         })
     );
 }
