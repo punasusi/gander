@@ -43,6 +43,18 @@ allow = [
 # host = "files.pythonhosted.org"
 # allow = [{ methods = ["GET"], path_prefix = "/packages" }]
 
+# Go modules, and the checksums that prove them: read-only, no credential. The sandbox
+# image sets GOPROXY to the first; `go` finds both through HTTPS_PROXY.
+# [[route]]
+# name = "go-modules"
+# host = "proxy.golang.org"
+# allow = [{ methods = ["GET"], path_prefix = "/" }]
+#
+# [[route]]
+# name = "go-checksums"
+# host = "sum.golang.org"
+# allow = [{ methods = ["GET"], path_prefix = "/" }]
+
 # ---- The parent goose ----
 # The parent has listeners of its own, and only routes marked `for = "parent"` answer
 # there. Sandboxes cannot reach these listeners, and their routes do not answer on them.

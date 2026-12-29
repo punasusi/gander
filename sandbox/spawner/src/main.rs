@@ -212,7 +212,7 @@ fn pod(settings: &Settings, id: &str, router: IpAddr) -> serde_json::Value {
                     "limits": {
                         "cpu": settings.cpu,
                         "memory": settings.memory,
-                        "ephemeral-storage": "4Gi",
+                        "ephemeral-storage": "8Gi",
                     },
                 },
                 "volumeMounts": [
@@ -223,7 +223,7 @@ fn pod(settings: &Settings, id: &str, router: IpAddr) -> serde_json::Value {
             }],
             "volumes": [
                 {"name": "workspace", "emptyDir": {"sizeLimit": settings.workspace_size}},
-                {"name": "home", "emptyDir": {"sizeLimit": "1Gi"}},
+                {"name": "home", "emptyDir": {"sizeLimit": "4Gi"}},
                 {"name": "tmp", "emptyDir": {"sizeLimit": "1Gi"}},
             ],
         },

@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # End-to-end checks of sandboxed subagents on a cluster set up with k8s/up.sh.
 #
-# usage: sandbox/test/e2e-k8s.sh [--slow] [--live]
+# usage: sandbox/test/e2e-k8s.sh [--slow] [--live] [--disruptive]
+#   --disruptive  also restart the router and the spawner under running sandboxes. On a
+#           cluster in use this ends other people's tasks.
 #   --slow  also wait for an over-full workspace to be evicted (about two minutes)
 #   --live  also fetch from the internet through the proxy and run real delegated
 #           subagents; this spends the router's real credential and needs a goose binary
@@ -14,11 +16,12 @@
 #                               where it is not a local one, and the node to run on
 set -uo pipefail
 
-slow=false live=false
+slow=false live=false disruptive=false
 for arg in "$@"; do
   case $arg in
     --slow) slow=true ;;
     --live) live=true ;;
+    --disruptive) disruptive=true ;;
     *) echo "unknown option $arg" >&2; exit 2 ;;
   esac
 done
@@ -118,6 +121,7 @@ if start_sandbox iso; then
   check "the agent has the repository's history" first "$(in_sandbox iso 'git -c safe.directory=/workspace -C /workspace log -1 --format=%s')"
   check "but not its configuration" 0 "$(in_sandbox iso 'grep -rc not-for-agents /workspace/.git/config; true' | head -1)"
   check "but for those named as exceptions" library "$(in_sandbox iso 'cat /workspace/deps/lib.txt')"
+  check "has Go to build and test with" go "$(in_sandbox iso 'go version 2>/dev/null | cut -d" " -f1')"
   check "runs as an ordinary user" 1000 "$(in_sandbox iso 'id -u')"
   check "no internet" 000 "$(code https://1.1.1.1)"
   check "no DNS" none "$(in_sandbox iso 'getent hosts example.com || echo none' | tail -1)"
@@ -136,6 +140,8 @@ if start_sandbox iso; then
     fcode() { fetch "curl -s -m 10 -o /dev/null -w '%{http_code}' $* 2>/dev/null; true" | tail -c 3; }
     check "clone from an allowed host" README "$(fetch 'cd /tmp && git clone -q --depth 1 https://github.com/octocat/Hello-World.git hw >/dev/null 2>&1; ls hw' | tail -1)"
     check "push to it is refused" 403 "$(fcode -X POST https://github.com/octocat/Hello-World.git/git-receive-pack)"
+    check "fetches a Go module through the proxy (needs the example config's Go routes)" ok \
+      "$(fetch 'cd /tmp && mkdir -p gomod && cd gomod && go mod init example.test/x >/dev/null 2>&1 && go get golang.org/x/text@v0.14.0 >/dev/null 2>&1 && echo ok' | tail -1)"
     check "an unlisted host is refused" 000 "$(fcode https://example.com)"
     check "going around the proxy fails" 000 "$(fcode --noproxy "'*'" https://github.com/)"
   fi
@@ -204,20 +210,22 @@ if start_sandbox par1 && start_sandbox par2 && start_sandbox par3; then
     check "sandbox $n returns its own change only" "from-$n.txt" "$(grep '^+++ b/' "$patch" 2>/dev/null | cut -c7- | tr '\n' ' ' | sed 's/ $//')"
   done
 
-  echo "router restart"
-  # The certificate is made anew at each start; the key it carries is what must stay.
-  authority() { in_sandbox par1 "curl -s -m 5 http://$router:8080/ca.pem" | openssl x509 -noout -pubkey 2>/dev/null | sha256sum; }
-  before=$(authority)
-  admin -n goose-router rollout restart deployment/goose-router >/dev/null
-  admin -n goose-router rollout status deployment/goose-router --timeout=120s >/dev/null
-  reached=000
-  for _ in $(seq 1 30); do
-    reached=$(in_sandbox par1 "curl -s -m 5 -o /dev/null -w '%{http_code}' http://$router:8080/anthropic/v1/models; true" | tail -c 3)
-    [ "$reached" = 000 ] || break
-    sleep 1
-  done
-  check "a running sandbox reaches the new router" 403 "$reached"
-  check "and still trusts it" "$before" "$(authority)"
+  if $disruptive; then
+    echo "router restart"
+    # The certificate is made anew at each start; the key it carries is what must stay.
+    authority() { in_sandbox par1 "curl -s -m 5 http://$router:8080/ca.pem" | openssl x509 -noout -pubkey 2>/dev/null | sha256sum; }
+    before=$(authority)
+    admin -n goose-router rollout restart deployment/goose-router >/dev/null
+    admin -n goose-router rollout status deployment/goose-router --timeout=120s >/dev/null
+    reached=000
+    for _ in $(seq 1 30); do
+      reached=$(in_sandbox par1 "curl -s -m 5 -o /dev/null -w '%{http_code}' http://$router:8080/anthropic/v1/models; true" | tail -c 3)
+      [ "$reached" = 000 ] || break
+      sleep 1
+    done
+    check "a running sandbox reaches the new router" 403 "$reached"
+    check "and still trusts it" "$before" "$(authority)"
+  fi
   stop_holders
   check "all are removed afterwards" "yes yes yes" "$(pod_gone par1 60) $(pod_gone par2 20) $(pod_gone par3 20)"
 else
@@ -304,30 +312,32 @@ if admin -n goose-parent get deployment goose-parent >/dev/null 2>&1; then
   else
     check "starts a sandbox" "an id" "$made"
   fi
-  echo "spawner restart"
-  # A launcher in the parent pod with a sandbox open, as goose would hold it.
-  in_parent 'rm -rf /workspace/e2e-sp /tmp/e2e-sp && mkdir -p /workspace/e2e-sp /tmp/e2e-sp && cd /workspace/e2e-sp && echo one > a.txt && git init -q \
-    && (setsid sh -c "sleep 600 | goose-sandbox-acp /workspace/e2e-sp /tmp/e2e-sp/run" >/dev/null 2>&1 &)'
-  held=
-  for _ in $(seq 1 60); do
-    held=$(in_parent 'cat /tmp/e2e-sp/run/sandbox-id 2>/dev/null')
-    [ -n "$held" ] && admin -n goose-sandbox exec "goose-sandbox-$held" -- test -e /workspace/a.txt 2>/dev/null && break
-    sleep 1
-  done
-  if [ -n "$held" ]; then
-    in_sandbox "$held" 'echo two > /workspace/a.txt' >/dev/null
-    admin -n goose-spawner rollout restart deployment/goose-spawner >/dev/null
-    admin -n goose-spawner rollout status deployment/goose-spawner --timeout=120s >/dev/null
-    kept=no
-    for _ in $(seq 1 90); do
-      [ "$(in_parent 'grep -c "^+two" /tmp/e2e-sp/run/changes.patch 2>/dev/null')" = 1 ] && { kept=yes; break; }
+  if $disruptive; then
+    echo "spawner restart"
+    # A launcher in the parent pod with a sandbox open, as goose would hold it.
+    in_parent 'rm -rf /workspace/e2e-sp /tmp/e2e-sp && mkdir -p /workspace/e2e-sp /tmp/e2e-sp && cd /workspace/e2e-sp && echo one > a.txt && git init -q \
+      && (setsid sh -c "sleep 600 | goose-sandbox-acp /workspace/e2e-sp /tmp/e2e-sp/run" >/dev/null 2>&1 &)'
+    held=
+    for _ in $(seq 1 60); do
+      held=$(in_parent 'cat /tmp/e2e-sp/run/sandbox-id 2>/dev/null')
+      [ -n "$held" ] && admin -n goose-sandbox exec "goose-sandbox-$held" -- test -e /workspace/a.txt 2>/dev/null && break
       sleep 1
     done
-    check "the work comes back when the spawner restarts under it" yes "$kept"
-    check "and the sandbox is removed" yes "$(pod_gone "$held" 60)"
-    in_parent 'pkill -f "sleep 600" 2>/dev/null; true' >/dev/null
-  else
-    check "a sandbox starts through the spawner launcher" started "did not start"
+    if [ -n "$held" ]; then
+      in_sandbox "$held" 'echo two > /workspace/a.txt' >/dev/null
+      admin -n goose-spawner rollout restart deployment/goose-spawner >/dev/null
+      admin -n goose-spawner rollout status deployment/goose-spawner --timeout=120s >/dev/null
+      kept=no
+      for _ in $(seq 1 90); do
+        [ "$(in_parent 'grep -c "^+two" /tmp/e2e-sp/run/changes.patch 2>/dev/null')" = 1 ] && { kept=yes; break; }
+        sleep 1
+      done
+      check "the work comes back when the spawner restarts under it" yes "$kept"
+      check "and the sandbox is removed" yes "$(pod_gone "$held" 60)"
+      in_parent 'pkill -f "sleep 600" 2>/dev/null; true' >/dev/null
+    else
+      check "a sandbox starts through the spawner launcher" started "did not start"
+    fi
   fi
   gateway=$(in_parent 'curl -s -m 8 -o /dev/null -w "%{http_code}" -X POST "$ANTHROPIC_HOST/v1/messages" -H content-type:application/json -d "{}"; true' | tail -c 3)
   case $gateway in 000) check "reaches its model gateway" "an answer" 000 ;; *) check "reaches its model gateway" ok ok ;; esac
