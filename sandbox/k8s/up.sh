@@ -47,7 +47,7 @@ else
   }
 fi
 
-if [ -n "${GOOSE_SANDBOX_K3D_CLUSTER:-}" ]; then
+if [ -n "${GOOSE_SANDBOX_K3D_CLUSTER:-}" ] && [ -z "$registry" ]; then
   k3d image import -c "$GOOSE_SANDBOX_K3D_CLUSTER" goose-sandbox-router:latest goose-sandbox-spawner:latest \
     ${GOOSE_SANDBOX_IMAGE:-goose-sandbox-claude:latest} >/dev/null
 fi
@@ -64,9 +64,10 @@ if [ ! -s "$config/secrets/router-authority-key" ]; then
 fi
 k -n goose-router create secret generic goose-router-secrets --from-file="$config/secrets" \
   --dry-run=client -o yaml | k apply -f - >/dev/null
-if [ -n "${GOOSE_SANDBOX_K3D_CLUSTER:-}" ] && docker image inspect goose-parent:latest >/dev/null 2>&1; then
+if [ -n "${GOOSE_SANDBOX_K3D_CLUSTER:-}" ] &&
+  { [ -n "$registry" ] || docker image inspect goose-parent:latest >/dev/null 2>&1; }; then
   # On k3d the code volume is a stand-in, and the parent's model gateway is on the host.
-  k3d image import -c "$GOOSE_SANDBOX_K3D_CLUSTER" goose-parent:latest >/dev/null
+  [ -n "$registry" ] || k3d image import -c "$GOOSE_SANDBOX_K3D_CLUSTER" goose-parent:latest >/dev/null
   k apply -f "$here/parent-netpol.yaml" >/dev/null
   k apply -f "$here/code-pvc-k3d.yaml" >/dev/null
   cidr=$(docker network inspect "k3d-$GOOSE_SANDBOX_K3D_CLUSTER" --format '{{(index .IPAM.Config 0).Subnet}}')
@@ -80,7 +81,7 @@ if [ -n "${GOOSE_SANDBOX_K3D_CLUSTER:-}" ] && docker image inspect goose-parent:
       -p "$(jq -n --arg hosts "$hosts"$'\n'"$gateway host.k3d.internal"$'\n' '{data: {NodeHosts: $hosts}}')" >/dev/null
   fi
   sed "s|K3D_NETWORK_CIDR|$cidr|" "$here/parent-netpol-k3d.yaml" | k apply -f - >/dev/null
-  k apply -f "$here/parent.yaml" >/dev/null
+  manifest "$here/parent.yaml" | k apply -f - >/dev/null
   k -n goose-parent rollout restart deployment/goose-parent >/dev/null
   k -n goose-parent rollout status deployment/goose-parent --timeout=120s >/dev/null
 elif [ -n "$registry" ]; then
