@@ -144,6 +144,21 @@ fn pod_name(id: &str) -> String {
 }
 
 /// The one kind of pod this service starts. Nothing in it comes from the request.
+/// What a sandbox reserves of its memory limit: 1Gi, or all of a limit that is less.
+fn reserved_memory(limit: &str) -> &str {
+    let under_a_gibibyte = match limit.strip_suffix("Mi") {
+        Some(mebibytes) => mebibytes.parse::<u64>().is_ok_and(|amount| amount < 1024),
+        None => ["Ki", "M", "K", "k"]
+            .iter()
+            .any(|unit| limit.ends_with(unit)),
+    };
+    if under_a_gibibyte {
+        limit
+    } else {
+        "1Gi"
+    }
+}
+
 fn pod(settings: &Settings, id: &str, router: IpAddr) -> serde_json::Value {
     let routes = format!("http://{router}:8080");
     let proxy = format!("http://{router}:8081");
@@ -193,7 +208,7 @@ fn pod(settings: &Settings, id: &str, router: IpAddr) -> serde_json::Value {
                     "capabilities": {"drop": ["ALL"]},
                 },
                 "resources": {
-                    "requests": {"cpu": "250m", "memory": "1Gi"},
+                    "requests": {"cpu": "250m", "memory": reserved_memory(&settings.memory)},
                     "limits": {
                         "cpu": settings.cpu,
                         "memory": settings.memory,
@@ -543,6 +558,14 @@ mod tests {
             let line = json!({"op": "delete", "id": id}).to_string();
             assert!(parse(&line).is_err(), "{id}");
         }
+    }
+
+    #[test]
+    fn a_pod_never_reserves_more_memory_than_it_is_allowed() {
+        assert_eq!(reserved_memory("4Gi"), "1Gi");
+        assert_eq!(reserved_memory("2048Mi"), "1Gi");
+        assert_eq!(reserved_memory("600Mi"), "600Mi");
+        assert_eq!(reserved_memory("500M"), "500M");
     }
 
     #[test]
