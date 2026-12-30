@@ -59,6 +59,10 @@ struct Settings {
     subscription_jobs: Vec<String>,
     /// Jobs whose sandboxes may reach hosts the router has no route for.
     open_jobs: Vec<String>,
+    /// The claim holding the code the parent works from, and the jobs whose sandboxes
+    /// may read all of it, at /code.
+    code_claim: String,
+    code_jobs: Vec<String>,
     /// Where runners on named machines dial in, and where their work is approved.
     /// Without both, nothing runs on a host.
     hosts_listen: Option<SocketAddr>,
@@ -108,6 +112,9 @@ struct Wanted {
     /// Reach hosts the router has no route for.
     #[serde(default)]
     open: bool,
+    /// Read the code volume, beside the workspace.
+    #[serde(default)]
+    code: bool,
     /// Tool servers to have, by the name of their route.
     #[serde(default)]
     tools: Vec<String>,
@@ -129,6 +136,7 @@ struct Granted {
     small_model: Option<String>,
     subscription: bool,
     open: bool,
+    code: bool,
     tools: Vec<String>,
     /// Not a sandbox at all: the named machine.
     host: Option<String>,
@@ -158,6 +166,9 @@ impl Settings {
         }
         if wanted.open && !may(&self.open_jobs) {
             return Err("this job may not run with open network access".into());
+        }
+        if wanted.code && (self.code_claim.is_empty() || !may(&self.code_jobs)) {
+            return Err("this job may not read the code volume".into());
         }
         let host = match wanted.host.as_str() {
             "" => None,
@@ -200,6 +211,7 @@ impl Settings {
             small_model: model_of("small"),
             subscription,
             open: wanted.open,
+            code: wanted.code,
             tools: wanted.tools.clone(),
             host,
         })
@@ -237,6 +249,8 @@ impl Settings {
             gateway_route: setting("GOOSE_SPAWNER_GATEWAY_ROUTE", ""),
             subscription_jobs: listed("GOOSE_SPAWNER_SUBSCRIPTION_JOBS"),
             open_jobs: listed("GOOSE_SPAWNER_OPEN_JOBS"),
+            code_claim: setting("GOOSE_SPAWNER_CODE_CLAIM", ""),
+            code_jobs: listed("GOOSE_SPAWNER_CODE_JOBS"),
             hosts_listen: address("GOOSE_SPAWNER_HOSTS_LISTEN")?,
             approvals_listen: address("GOOSE_SPAWNER_APPROVALS_LISTEN")?,
             hosts: listed("GOOSE_SPAWNER_HOSTS"),
@@ -487,6 +501,20 @@ fn pod(settings: &Settings, id: &str, router: IpAddr, granted: &Granted) -> serd
             }],
         }});
     }
+    if granted.code {
+        pod["metadata"]["labels"]["goose/code"] = "granted".into();
+        let volume = json!({
+            "name": "code",
+            "persistentVolumeClaim": {"claimName": settings.code_claim, "readOnly": true},
+        });
+        let mount = json!({"name": "code", "mountPath": "/code", "readOnly": true});
+        if let Some(volumes) = pod["spec"]["volumes"].as_array_mut() {
+            volumes.push(volume);
+        }
+        if let Some(mounts) = pod["spec"]["containers"][0]["volumeMounts"].as_array_mut() {
+            mounts.push(mount);
+        }
+    }
     if !settings.cache_claim.is_empty() {
         let volume = json!({
             "name": "cache",
@@ -706,6 +734,17 @@ async fn read_request(reader: &mut BufReader<OwnedReadHalf>) -> Result<Request, 
 }
 
 /// Carries one connection's bytes to and from a runner's until either side ends.
+/// Ends when the caller has hung up, which shows even while what it sent is still unread.
+async fn left(caller: &OwnedReadHalf) {
+    loop {
+        match caller.ready(tokio::io::Interest::READABLE).await {
+            Ok(state) if !state.is_read_closed() => {}
+            _ => return,
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
 async fn relay(
     mut host: TcpStream,
     reader: &mut BufReader<OwnedReadHalf>,
@@ -761,7 +800,13 @@ async fn connection(
                             job: &job,
                             request: &wanted.request,
                         };
-                        hosts.create(work, workspace_bytes, wait, &mut reader).await
+                        match hosts.approved(&work, wait, left(reader.get_ref())).await {
+                            Ok(id) => hosts
+                                .fill(&work, &id, workspace_bytes, &mut reader)
+                                .await
+                                .map(|()| id),
+                            Err(refused) => Err(refused),
+                        }
                     } else {
                         Err("the request's name is not a plain name".to_string())
                     }
@@ -884,6 +929,7 @@ mod tests {
                     model: "small".into(),
                     subscription: true,
                     open: false,
+                    code: false,
                     tools: vec![],
                     host: String::new(),
                     request: String::new(),
@@ -1098,6 +1144,52 @@ mod tests {
         let granted = settings.grant(&open("research")).unwrap();
         let pod = pod(&settings, ID, "10.0.0.7".parse().unwrap(), &granted);
         assert_eq!(pod["metadata"]["labels"]["goose/network"], "open");
+    }
+
+    #[tokio::test]
+    async fn a_caller_that_hangs_up_is_noticed_while_its_workspace_is_unread() {
+        use tokio::io::AsyncWriteExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut caller = TcpStream::connect(address).await.unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let (reader, _writer) = stream.into_split();
+        caller.write_all(b"a workspace nobody read").await.unwrap();
+        let still_there = tokio::time::timeout(Duration::from_millis(300), left(&reader)).await;
+        assert!(still_there.is_err());
+        drop(caller);
+        tokio::time::timeout(Duration::from_secs(5), left(&reader))
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn the_code_volume_is_only_for_listed_jobs_and_read_only() {
+        let mut settings = gateway_settings();
+        let reads = |job: &str| Wanted {
+            job: job.into(),
+            code: true,
+            ..Wanted::default()
+        };
+        settings.code_jobs = vec!["briefs".into()];
+        assert!(settings.grant(&reads("briefs")).is_err());
+        settings.code_claim = "code".into();
+        assert!(settings.grant(&reads("other")).is_err());
+        let granted = settings.grant(&reads("briefs")).unwrap();
+        let with = pod(&settings, ID, "10.0.0.7".parse().unwrap(), &granted);
+        assert_eq!(with["metadata"]["labels"]["goose/code"], "granted");
+        let mounted = |pod: &serde_json::Value| {
+            pod["spec"]["containers"][0]["volumeMounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|mount| mount["mountPath"] == "/code")
+                .cloned()
+        };
+        assert_eq!(mounted(&with).unwrap()["readOnly"], true);
+        let plain = settings.grant(&Wanted::default()).unwrap();
+        let without = pod(&settings, ID, "10.0.0.7".parse().unwrap(), &plain);
+        assert!(mounted(&without).is_none());
     }
 
     #[test]

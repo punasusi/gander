@@ -351,6 +351,8 @@ ROUTE
         check "will not put a job that is not listed on the subscription" refused "$(refused '{"op":"create","workspace_bytes":0,"job":"e2e","subscription":true}')"
       [ -n "$(setting OPEN_JOBS)" ] ||
         check "will not give a job that is not listed open network access" refused "$(refused '{"op":"create","workspace_bytes":0,"job":"e2e","open":true}')"
+      [ -n "$(setting CODE_JOBS)" ] ||
+        check "will not let a job that is not listed read the code volume" refused "$(refused '{"op":"create","workspace_bytes":0,"job":"e2e","code":true}')"
       check "will not take a model tier it has no model for" refused "$(refused '{"op":"create","workspace_bytes":0,"model":"no-such-tier"}')"
     fi
     spawn "{\"op\":\"delete\",\"id\":\"$id\"}" >/dev/null

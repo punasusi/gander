@@ -184,13 +184,13 @@ impl Hosts {
         }
     }
 
-    /// Waits until someone approves this work, then puts its workspace on the host.
-    pub async fn create<R: tokio::io::AsyncRead + Unpin>(
+    /// Waits until someone approves this work, and gives it its id. Work whose caller
+    /// leaves first is dropped, so nobody is asked to approve it for no one.
+    pub async fn approved(
         &self,
-        Work { host, job, request }: Work<'_>,
-        workspace_bytes: u64,
+        Work { host, job, request }: &Work<'_>,
         approval_wait: Duration,
-        reader: &mut R,
+        caller_left: impl std::future::Future<Output = ()>,
     ) -> Result<String, String> {
         let id = uuid::Uuid::new_v4().hyphenated().to_string();
         let (decide, decided) = oneshot::channel();
@@ -206,15 +206,29 @@ impl Hosts {
                 },
             );
         }
-        let approved = tokio::time::timeout(approval_wait, decided).await;
+        let approved = tokio::select! {
+            approved = tokio::time::timeout(approval_wait, decided) => Some(approved),
+            () = caller_left => None,
+        };
         if let Ok(mut pending) = self.pending.lock() {
             pending.remove(&id);
         }
         match approved {
-            Ok(Ok(true)) => {}
-            Ok(_) => return Err("running on the host was not approved".into()),
-            Err(_) => return Err("nobody approved running on the host in time".into()),
+            Some(Ok(Ok(true))) => Ok(id),
+            Some(Ok(_)) => Err("running on the host was not approved".into()),
+            Some(Err(_)) => Err("nobody approved running on the host in time".into()),
+            None => Err("the caller left before the work was approved".into()),
         }
+    }
+
+    /// Puts approved work's workspace on its host.
+    pub async fn fill<R: tokio::io::AsyncRead + Unpin>(
+        &self,
+        Work { host, job, .. }: &Work<'_>,
+        id: &str,
+        workspace_bytes: u64,
+        reader: &mut R,
+    ) -> Result<(), String> {
         let mut stream = self
             .start(
                 host,
@@ -229,16 +243,15 @@ impl Hosts {
             _ => Err("filling the workspace on the host failed".to_string()),
         };
         if let Err(error) = filled {
-            // Whoever asked may have left while the work waited for its approval: the
-            // host keeps nothing of work that never started.
+            // The host keeps nothing of work that never started.
             drop(stream);
-            let _ = self.delete(host, &id).await;
+            let _ = self.delete(host, id).await;
             return Err(error);
         }
         if let Ok(mut work) = self.work.lock() {
-            work.insert(id.clone(), host.to_string());
+            work.insert(id.to_string(), host.to_string());
         }
-        Ok(id)
+        Ok(())
     }
 
     /// The agent's input and output on the host, once it has started.
@@ -323,6 +336,12 @@ impl Hosts {
 mod tests {
     use super::*;
 
+    const DESK: Work<'static> = Work {
+        host: "desk",
+        job: "job",
+        request: "r-1",
+    };
+
     /// What a runner answers to a nonce.
     fn proof(token: &str, nonce: &str) -> String {
         let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, token.trim().as_bytes());
@@ -349,18 +368,8 @@ mod tests {
         let hosts = std::sync::Arc::new(Hosts::default());
         let waiting = hosts.clone();
         let work = tokio::spawn(async move {
-            let mut nothing = tokio::io::empty();
             waiting
-                .create(
-                    Work {
-                        host: "desk",
-                        job: "job",
-                        request: "r-1",
-                    },
-                    0,
-                    Duration::from_secs(5),
-                    &mut nothing,
-                )
+                .approved(&DESK, Duration::from_secs(5), std::future::pending())
                 .await
         });
         let id = loop {
@@ -383,19 +392,20 @@ mod tests {
     #[tokio::test]
     async fn work_nobody_approves_is_given_up() {
         let hosts = Hosts::default();
-        let mut nothing = tokio::io::empty();
         let refused = hosts
-            .create(
-                Work {
-                    host: "desk",
-                    job: "job",
-                    request: "r-1",
-                },
-                0,
-                Duration::from_millis(20),
-                &mut nothing,
-            )
+            .approved(&DESK, Duration::from_millis(20), std::future::pending())
             .await;
         assert!(refused.unwrap_err().contains("in time"));
+    }
+
+    #[tokio::test]
+    async fn work_whose_caller_left_is_dropped_and_no_longer_listed() {
+        let hosts = Hosts::default();
+        let refused = hosts
+            .approved(&DESK, Duration::from_secs(5), std::future::ready(()))
+            .await;
+        assert!(refused.unwrap_err().contains("the caller left"));
+        let listed = hosts.approval(&json!({"op": "pending"}));
+        assert_eq!(listed["pending"].as_array().unwrap().len(), 0);
     }
 }
