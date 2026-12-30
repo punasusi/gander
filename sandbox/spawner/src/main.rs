@@ -46,6 +46,9 @@ struct Settings {
     max_workspace_bytes: u64,
     /// The one node sandboxes run on, whatever its taints. Empty: any node.
     node: String,
+    /// The node sandboxes run on while it has room; they may run on any other. Only
+    /// read when `node` is empty.
+    preferred_node: String,
     /// A volume claim in the sandboxes' namespace that every sandbox gets read-only at
     /// /cache. Empty: none.
     cache_claim: String,
@@ -175,6 +178,7 @@ impl Settings {
             router_service: setting("GOOSE_SPAWNER_ROUTER_SERVICE", "goose-router"),
             max_workspace_bytes: number("GOOSE_SPAWNER_MAX_WORKSPACE_BYTES", "1073741824")?,
             node: setting("GOOSE_SPAWNER_NODE", ""),
+            preferred_node: setting("GOOSE_SPAWNER_PREFERRED_NODE", ""),
             cache_claim: setting("GOOSE_SPAWNER_CACHE_CLAIM", ""),
             gateway_route: setting("GOOSE_SPAWNER_GATEWAY_ROUTE", ""),
             subscription_jobs: listed("GOOSE_SPAWNER_SUBSCRIPTION_JOBS"),
@@ -394,6 +398,18 @@ fn pod(settings: &Settings, id: &str, router: IpAddr, granted: &Granted) -> serd
     if !settings.node.is_empty() {
         pod["spec"]["nodeSelector"] = json!({"kubernetes.io/hostname": settings.node});
         pod["spec"]["tolerations"] = json!([{"operator": "Exists"}]);
+    } else if !settings.preferred_node.is_empty() {
+        pod["spec"]["tolerations"] = json!([{"operator": "Exists"}]);
+        pod["spec"]["affinity"] = json!({"nodeAffinity": {
+            "preferredDuringSchedulingIgnoredDuringExecution": [{
+                "weight": 100,
+                "preference": {"matchExpressions": [{
+                    "key": "kubernetes.io/hostname",
+                    "operator": "In",
+                    "values": [settings.preferred_node],
+                }]},
+            }],
+        }});
     }
     if !settings.cache_claim.is_empty() {
         let volume = json!({

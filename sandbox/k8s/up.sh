@@ -17,6 +17,9 @@
 #   GOOSE_SANDBOX_TAG           image tag to deploy from the registry (default: latest)
 #   GOOSE_SANDBOX_NODE          run everything, sandboxes included, on this node only,
 #                               whatever its taints
+#   GOOSE_SANDBOX_ANY_NODE      1: sandboxes prefer GOOSE_SANDBOX_NODE but may run on any
+#                               node. A build cache must then be on storage that every
+#                               node can mount (GOOSE_SANDBOX_BUILD_CACHE_CLASS).
 #   GOOSE_SANDBOX_ROUTER_NODE   run the router on this node instead
 #   GOOSE_SANDBOX_GATEWAY_ROUTE the router route (its prefix, without the slash) to the
 #                               model sandboxes use by default. Without it every
@@ -44,6 +47,9 @@
 #                               every sandbox starts from: a job fills it every few
 #                               hours from the Go modules in the code folder. Needs
 #                               GOOSE_SANDBOX_CODE_HOST_PATH.
+#   GOOSE_SANDBOX_BUILD_CACHE_CLASS  the storage class of a new build cache, which must
+#                               allow mounting from many nodes at once (default: the
+#                               cluster's default class, on one node)
 #   GOOSE_SANDBOX_CODE_SIZE     make the code volume `goose-code` at this size, such as
 #                               20Gi, if it does not exist; something else fills it
 #   GOOSE_SANDBOX_CODE_HOST_PATH  or make it this folder on GOOSE_SANDBOX_NODE, which
@@ -121,7 +127,7 @@ manifest() {
   case $1 in */router.yaml) on=${GOOSE_SANDBOX_ROUTER_NODE:-$node} ;; esac
   [ -z "$node" ] || placement=(
     -e "s#^    spec:\$#&\n      nodeSelector: {kubernetes.io/hostname: $on}\n      tolerations: [{operator: Exists}]#"
-    -e "s#^( *)- \\{name: GOOSE_SPAWNER_IMAGE,.*#&\n\\1- {name: GOOSE_SPAWNER_NODE, value: \"$node\"}#"
+    -e "s#^( *)- \\{name: GOOSE_SPAWNER_IMAGE,.*#&\n\\1- {name: GOOSE_SPAWNER_${GOOSE_SANDBOX_ANY_NODE:+PREFERRED_}NODE, value: \"$node\"}#"
   )
   local most=${GOOSE_SANDBOX_MAX:-10} workspace=() cached=()
   # With a build cache: its claim and the code's in the sandboxes' namespace, one more
@@ -348,12 +354,15 @@ PVC
   if [ -n "${GOOSE_SANDBOX_BUILD_CACHE_SIZE:-}" ]; then
     [ -n "$code_path" ] || { echo "GOOSE_SANDBOX_BUILD_CACHE_SIZE needs GOOSE_SANDBOX_CODE_HOST_PATH" >&2; exit 1; }
     code_claim goose-sandbox goose-code-goose-sandbox
+    cache_mode=ReadWriteOnce
+    [ -z "${GOOSE_SANDBOX_BUILD_CACHE_CLASS:-}" ] || cache_mode=ReadWriteMany
     k -n goose-sandbox get pvc goose-build-cache >/dev/null 2>&1 || k apply -f - >/dev/null <<PVC
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata: {name: goose-build-cache, namespace: goose-sandbox}
 spec:
-  accessModes: [ReadWriteOnce]
+  ${GOOSE_SANDBOX_BUILD_CACHE_CLASS:+storageClassName: $GOOSE_SANDBOX_BUILD_CACHE_CLASS}
+  accessModes: [$cache_mode]
   resources: {requests: {storage: $GOOSE_SANDBOX_BUILD_CACHE_SIZE}}
 PVC
     # The job is a sandbox in all but two things: it reads the code and may write the
