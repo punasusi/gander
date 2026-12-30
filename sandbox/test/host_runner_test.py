@@ -109,26 +109,21 @@ def archive(*members):
 
 
 class UnpackTest(unittest.TestCase):
-    """On a Python without extraction filters the runner checks members itself."""
+    """The check the runner makes itself on a Python without extraction filters."""
 
-    def setUp(self):
-        self.filter = getattr(tarfile, "data_filter", None)
-        if self.filter:
-            del tarfile.data_filter
+    def test_plain_files_pass(self):
+        members = runner.checked(archive(("a/b.txt", "file")), tempfile.mkdtemp())
+        self.assertEqual([member.name for member in members], ["a/b.txt"])
 
-    def tearDown(self):
-        if self.filter:
-            tarfile.data_filter = self.filter
+    def test_nothing_may_land_outside_the_workspace(self):
+        for member in (("../x", "file"), ("/abs", "file"), ("l", "link")):
+            with self.assertRaises(ValueError):
+                runner.checked(archive(member), tempfile.mkdtemp())
 
-    def test_plain_files_are_unpacked(self):
+    def test_a_workspace_is_unpacked(self):
         folder = tempfile.mkdtemp()
         runner.unpack(archive(("a/b.txt", "file")), folder)
         self.assertTrue(os.path.exists(os.path.join(folder, "a", "b.txt")))
-
-    def test_nothing_lands_outside_the_workspace(self):
-        for member in (("../x", "file"), ("/abs", "file"), ("l", "link")):
-            with self.assertRaises(ValueError):
-                runner.unpack(archive(member), tempfile.mkdtemp())
 
 
 if __name__ == "__main__":
