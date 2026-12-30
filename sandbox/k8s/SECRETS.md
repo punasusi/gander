@@ -37,6 +37,13 @@ namespace and no service account token.
 The same key again, in the namespace named as `GOOSE_SANDBOX_CLIENT_NAMESPACE`, for the
 pods there that call the ACP server. It must hold the same value as the one above.
 
+## `goose-spawner/goose-spawner-hosts` (optional)
+
+Only where work may run on a named machine (`GOOSE_SANDBOX_HOSTS`). One key per host,
+named as the host, holding a random token (`openssl rand -hex 32`). The runner on that
+machine holds the same token in a file and proves it without sending it. Without the
+Secret the spawner starts and no runner can connect.
+
 ## What holds no secret
 
 - Sandbox pods: nothing. They reach the router by address and present no credential.
