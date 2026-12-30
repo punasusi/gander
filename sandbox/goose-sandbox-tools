@@ -1,0 +1,39 @@
+#!/usr/bin/env node
+// Stands between whoever talks to the sandbox's agent and the agent, and adds the tool
+// servers this sandbox was granted to each session the agent is asked to start. The
+// caller does not know the router's address and need not know which tools were granted;
+// the agent is given both here. Everything else passes through untouched.
+//
+// usage: goose-sandbox-tools <agent command...>
+//   GOOSE_SANDBOX_TOOL_ROUTES  names of the routes, space separated
+//   GOOSE_SANDBOX_ROUTER_URL   where the router's routes are
+const { spawn } = require("node:child_process");
+const readline = require("node:readline");
+
+const router = process.env.GOOSE_SANDBOX_ROUTER_URL;
+const servers = (process.env.GOOSE_SANDBOX_TOOL_ROUTES || "")
+  .split(/\s+/)
+  .filter(Boolean)
+  .map((name) => ({ type: "http", name, url: `${router}/${name}`, headers: [] }));
+
+const agent = spawn(process.argv[2], process.argv.slice(3), {
+  stdio: ["pipe", "inherit", "inherit"],
+});
+agent.on("exit", (code) => process.exit(code ?? 1));
+agent.stdin.on("error", () => {});
+
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  let out = line;
+  try {
+    const message = JSON.parse(line);
+    if (message.method === "session/new" || message.method === "session/load") {
+      const given = message.params.mcpServers || [];
+      const names = new Set(given.map((server) => server.name));
+      message.params.mcpServers = [...given, ...servers.filter((server) => !names.has(server.name))];
+      out = JSON.stringify(message);
+    }
+  } catch {
+    // Not for this to judge: the agent gets the line as it came.
+  }
+  agent.stdin.write(out + "\n");
+}).on("close", () => agent.stdin.end());

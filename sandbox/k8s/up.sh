@@ -30,6 +30,18 @@
 #                               subscription, comma separated (default: none)
 #   GOOSE_SANDBOX_OPEN_JOBS     names of the jobs whose sandboxes may reach hosts the
 #                               router has no route for (default: none)
+#   GOOSE_SANDBOX_TOOLS         tool servers a sandbox may be given, each a route of
+#                               the router, with the jobs that may have it:
+#                               `route=job|job,route=*`
+#   GOOSE_SANDBOX_HOSTS         machines outside the cluster that work may be sent to in
+#                               place of a sandbox, space separated. Each needs its
+#                               token as a key of that name in the Secret
+#                               `goose-spawner-hosts` (namespace goose-spawner) and a
+#                               runner (goose-host-runner) that dials in to the
+#                               node port this script prints. Work only goes there for
+#                               the jobs in GOOSE_SANDBOX_HOST_JOBS, and only once the
+#                               client namespace has approved it (spawner port 8092).
+#   GOOSE_SANDBOX_HOST_JOBS     names of the jobs that may run on a host (default: none)
 #   GOOSE_SANDBOX_ONLY          `router` or `spawner`: update that one alone, from the
 #                               registry, and leave the parent running. For a change
 #                               to the router's configuration or image, or to the
@@ -129,7 +141,8 @@ manifest() {
     -e "s#^    spec:\$#&\n      nodeSelector: {kubernetes.io/hostname: $on}\n      tolerations: [{operator: Exists}]#"
     -e "s#^( *)- \\{name: GOOSE_SPAWNER_IMAGE,.*#&\n\\1- {name: GOOSE_SPAWNER_${GOOSE_SANDBOX_ANY_NODE:+PREFERRED_}NODE, value: \"$node\"}#"
   )
-  local most=${GOOSE_SANDBOX_MAX:-10} workspace=() cached=()
+  local most=${GOOSE_SANDBOX_MAX:-10} workspace=() cached=() host_files="" host
+  for host in ${GOOSE_SANDBOX_HOSTS:-}; do host_files+="${host_files:+,}$host=/hosts/$host"; done
   # With a build cache: its claim and the code's in the sandboxes' namespace, one more
   # pod for the job that fills it, and the spawner told to mount it.
   if [ -n "${GOOSE_SANDBOX_BUILD_CACHE_SIZE:-}" ]; then
@@ -153,6 +166,9 @@ manifest() {
     -e "s#(name: GOOSE_SPAWNER_MODELS, value: )\"\"#\\1\"${GOOSE_SANDBOX_MODELS:-}\"#" \
     -e "s#(name: GOOSE_SPAWNER_SUBSCRIPTION_JOBS, value: )\"\"#\\1\"${GOOSE_SANDBOX_SUBSCRIPTION_JOBS:-}\"#" \
     -e "s#(name: GOOSE_SPAWNER_OPEN_JOBS, value: )\"\"#\\1\"${GOOSE_SANDBOX_OPEN_JOBS:-}\"#" \
+    -e "s#(name: GOOSE_SPAWNER_TOOLS, value: )\"\"#\\1\"${GOOSE_SANDBOX_TOOLS:-}\"#" \
+    -e "s#(name: GOOSE_SPAWNER_HOSTS, value: )\"\"#\\1\"$host_files\"#" \
+    -e "s#(name: GOOSE_SPAWNER_HOST_JOBS, value: )\"\"#\\1\"${GOOSE_SANDBOX_HOST_JOBS:-}\"#" \
     "${images[@]}" "${placement[@]}" "${workspace[@]}" "$1"
 }
 
@@ -211,6 +227,46 @@ fi
 manifest "$here/router.yaml" | k apply -f - >/dev/null
 manifest "$here/spawner.yaml" | k apply -f - >/dev/null
 k -n goose-spawner rollout restart deployment/goose-spawner >/dev/null
+# Runners on hosts come from outside the cluster and whoever approves their work from the
+# client namespace: each gets a way in to its own listener and to nothing else.
+if [ -n "${GOOSE_SANDBOX_HOSTS:-}" ]; then
+  k apply -f - >/dev/null <<HOSTS
+apiVersion: v1
+kind: Service
+metadata: {name: goose-spawner-hosts, namespace: goose-spawner}
+spec:
+  type: NodePort
+  selector: {app: goose-spawner}
+  ports: [{port: 8091, targetPort: 8091}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: spawner-ingress-host-runners, namespace: goose-spawner}
+spec:
+  podSelector: {matchLabels: {app: goose-spawner}}
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{ipBlock: {cidr: 0.0.0.0/0}}]
+      ports: [{protocol: TCP, port: 8091}]
+    - from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ${GOOSE_SANDBOX_CLIENT_NAMESPACE:-goose-none}}}}]
+      ports: [{protocol: TCP, port: 8092}]
+HOSTS
+  # Where the cluster's network is Cilium, machines that are nodes, and callers from
+  # outside, are not addresses to it but kinds of caller, and are let in as such.
+  if k get crd ciliumnetworkpolicies.cilium.io >/dev/null 2>&1; then
+    k apply -f - >/dev/null <<HOSTS
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata: {name: spawner-ingress-host-runners, namespace: goose-spawner}
+spec:
+  endpointSelector: {matchLabels: {app: goose-spawner}}
+  ingress:
+    - fromEntities: [host, remote-node, world]
+      toPorts: [{ports: [{port: "8091", protocol: TCP}]}]
+HOSTS
+  fi
+  echo "host runners dial in to node port $(k -n goose-spawner get service goose-spawner-hosts -o jsonpath='{.spec.ports[0].nodePort}')"
+fi
 router_config
 client=${GOOSE_SANDBOX_CLIENT_NAMESPACE:-}
 if [ "${GOOSE_SANDBOX_SECRETS_FROM_FILES:-}" = 1 ]; then

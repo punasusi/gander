@@ -328,6 +328,8 @@ ROUTE
   check "will not take a command from the caller" refused "$(refused '{"op":"attach","id":"0198f2a4-7c1e-4b6f-9a3d-2f5e8c7b6a10","command":"sh"}')"
   check "will not act on a name that is not a sandbox id" refused "$(refused '{"op":"delete","id":"../goose-router"}')"
   check "knows no other operations" refused "$(refused '{"op":"exec","id":"0198f2a4-7c1e-4b6f-9a3d-2f5e8c7b6a10"}')"
+  check "will not give tools that are not set up" refused "$(refused '{"op":"create","workspace_bytes":0,"job":"e2e","tools":["e2e-no-such-tools"]}')"
+  check "will not run work on a host that is not named" refused "$(refused '{"op":"create","workspace_bytes":0,"job":"e2e","host":"e2e-no-such-host"}')"
   check "will not take an oversized workspace" refused "$(refused '{"op":"create","workspace_bytes":99999999999}')"
   made=$(spawn '{"op":"create","workspace_bytes":0}')
   if [[ $made =~ \"id\":\"([0-9a-f-]{36})\" ]]; then
