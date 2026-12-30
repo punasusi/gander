@@ -884,3 +884,116 @@ async fn a_request_read_for_the_log_arrives_upstream_whole() {
     assert_eq!(seen["body_bytes"], body.len());
     assert_eq!(seen["path"], "/mcp");
 }
+
+/// A cluster that says the pod at every address is `name` in the namespace `work`, with
+/// the given label.
+async fn fake_cluster(tier: &'static str) -> SocketAddr {
+    serve(
+        axum::Router::new().fallback(move |request: Request| async move {
+            assert_eq!(request.uri().path(), "/api/v1/pods");
+            let address = request
+                .uri()
+                .query()
+                .unwrap()
+                .rsplit("%3D")
+                .next()
+                .unwrap()
+                .to_string();
+            Response::new(Body::from(
+                serde_json::json!({"items": [{
+                    "metadata": {"namespace": "work", "name": "runner-1", "labels": {"tier": tier}},
+                    "spec": {"serviceAccountName": "runner"},
+                    "status": {"phase": "Running", "podIP": address},
+                }]})
+                .to_string(),
+            ))
+        }),
+    )
+    .await
+}
+
+async fn router_with_callers(cluster: SocketAddr, secret: &Path) -> String {
+    let upstream = serve(axum::Router::new().fallback(upstream)).await;
+    let config: Config = toml::from_str(&format!(
+        r#"
+        listen = "127.0.0.1:0"
+        [cluster]
+        api = {{ url = "http://{cluster}" }}
+        [[route]]
+        name = "paid"
+        prefix = "/paid"
+        upstream = "http://{upstream}"
+        callers = [{{ namespace = "work", labels = {{ tier = "paid" }} }}]
+        allow = [{{ path_prefix = "/" }}]
+        inject = [{{ header = "authorization", value_prefix = "Bearer ", file = "{}" }}]
+        [[route]]
+        name = "open"
+        prefix = "/open"
+        upstream = "http://{upstream}"
+        allow = [{{ path_prefix = "/" }}]
+        "#,
+        secret.display()
+    ))
+    .unwrap();
+    format!(
+        "http://{}",
+        serve(app(super::router(config).unwrap(), Audience::Sandbox)).await
+    )
+}
+
+#[tokio::test]
+async fn a_route_with_callers_is_only_for_the_pods_it_describes() {
+    let secret = secret_file("callers", "real-secret");
+    let paid = router_with_callers(fake_cluster("paid").await, &secret).await;
+    let seen: serde_json::Value = client()
+        .get(format!("{paid}/paid/thing"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(seen["headers"]["authorization"], "Bearer real-secret");
+
+    let free = router_with_callers(fake_cluster("free").await, &secret).await;
+    let refused = client()
+        .get(format!("{free}/paid/thing"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let open = client()
+        .get(format!("{free}/open/thing"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(open.status(), StatusCode::OK);
+}
+
+#[test]
+fn callers_need_a_cluster_to_ask_and_a_cluster_route_needs_callers() {
+    let config = |text: &str| toml::from_str::<Config>(text).unwrap().check();
+    let no_cluster = config(
+        r#"
+        listen = "127.0.0.1:0"
+        [[route]]
+        name = "a"
+        prefix = "/a"
+        upstream = "http://127.0.0.1:1"
+        callers = [{ namespace = "work" }]
+        "#,
+    );
+    assert!(no_cluster.unwrap_err().contains("[cluster]"));
+    let no_callers = config(
+        r#"
+        listen = "127.0.0.1:0"
+        [cluster]
+        [[route]]
+        name = "a"
+        for = "cluster"
+        prefix = "/a"
+        upstream = "http://127.0.0.1:1"
+        "#,
+    );
+    assert!(no_callers.unwrap_err().contains("callers"));
+}

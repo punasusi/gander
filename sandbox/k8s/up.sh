@@ -16,6 +16,16 @@
 #   GOOSE_SANDBOX_TAG           image tag to deploy from the registry (default: latest)
 #   GOOSE_SANDBOX_NODE          run everything, sandboxes included, on this node only,
 #                               whatever its taints
+#   GOOSE_SANDBOX_ROUTER_NODE   run the router on this node instead
+#   GOOSE_SANDBOX_GATEWAY_ROUTE the router route (its prefix, without the slash) to the
+#                               model sandboxes use by default. Without it every
+#                               sandbox uses the subscription route, `anthropic`.
+#   GOOSE_SANDBOX_MODELS        the model of each tier a task may ask for, such as
+#                               `small=NAME,standard=NAME,large=NAME`
+#   GOOSE_SANDBOX_SUBSCRIPTION_JOBS  names of the jobs whose sandboxes may use the
+#                               subscription, comma separated (default: none)
+#   GOOSE_SANDBOX_OPEN_JOBS     names of the jobs whose sandboxes may reach hosts the
+#                               router has no route for (default: none)
 #   GOOSE_SANDBOX_ONLY          `router` or `spawner`: update that one alone, from the
 #                               registry, and leave the parent running. For a change
 #                               to the router's configuration or image, or to the
@@ -106,8 +116,10 @@ manifest() {
   local images=() placement=()
   [ -z "$registry" ] ||
     images=(-e "s#(goose-(sandbox-router|sandbox-spawner|sandbox-claude|parent)):latest#$registry/\\1:$tag#")
+  local on=$node
+  case $1 in */router.yaml) on=${GOOSE_SANDBOX_ROUTER_NODE:-$node} ;; esac
   [ -z "$node" ] || placement=(
-    -e "s#^    spec:\$#&\n      nodeSelector: {kubernetes.io/hostname: $node}\n      tolerations: [{operator: Exists}]#"
+    -e "s#^    spec:\$#&\n      nodeSelector: {kubernetes.io/hostname: $on}\n      tolerations: [{operator: Exists}]#"
     -e "s#^( *)- \\{name: GOOSE_SPAWNER_IMAGE,.*#&\n\\1- {name: GOOSE_SPAWNER_NODE, value: \"$node\"}#"
   )
   local most=${GOOSE_SANDBOX_MAX:-10} workspace=() cached=()
@@ -130,6 +142,10 @@ manifest() {
     -e "s#^(    limits\\.ephemeral-storage: )120Gi#\\1$((most * 12))Gi#" \
     "${cached[@]}" \
     -e "s#(name: GOOSE_PUSH_FORKS, value: )\"\"#\\1\"${GOOSE_SANDBOX_PUSH_FORKS:-}\"#" \
+    -e "s#(name: GOOSE_SPAWNER_GATEWAY_ROUTE, value: )\"\"#\\1\"${GOOSE_SANDBOX_GATEWAY_ROUTE:-}\"#" \
+    -e "s#(name: GOOSE_SPAWNER_MODELS, value: )\"\"#\\1\"${GOOSE_SANDBOX_MODELS:-}\"#" \
+    -e "s#(name: GOOSE_SPAWNER_SUBSCRIPTION_JOBS, value: )\"\"#\\1\"${GOOSE_SANDBOX_SUBSCRIPTION_JOBS:-}\"#" \
+    -e "s#(name: GOOSE_SPAWNER_OPEN_JOBS, value: )\"\"#\\1\"${GOOSE_SANDBOX_OPEN_JOBS:-}\"#" \
     "${images[@]}" "${placement[@]}" "${workspace[@]}" "$1"
 }
 

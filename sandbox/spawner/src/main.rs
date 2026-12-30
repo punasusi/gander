@@ -49,6 +49,16 @@ struct Settings {
     /// A volume claim in the sandboxes' namespace that every sandbox gets read-only at
     /// /cache. Empty: none.
     cache_claim: String,
+    /// The router's route to the model that sandboxes use unless they are let onto the
+    /// subscription. Empty: every sandbox uses the subscription route, `anthropic`.
+    gateway_route: String,
+    /// Jobs whose sandboxes may use the subscription, by name; `*` is every job.
+    subscription_jobs: Vec<String>,
+    /// Jobs whose sandboxes may reach hosts the router has no route for.
+    open_jobs: Vec<String>,
+    /// The model each tier stands for, as `tier=model` pairs. A tier that is not listed
+    /// cannot be asked for; with none listed the agent picks its own model.
+    models: Vec<(String, String)>,
     /// Extra arguments for every kubectl call, such as a kubeconfig outside a cluster.
     kubectl_args: Vec<String>,
 }
@@ -57,7 +67,94 @@ fn setting(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_string())
 }
 
+fn listed(name: &str) -> Vec<String> {
+    setting(name, "")
+        .split([',', ' '])
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// What a sandbox is asked to be, beyond the fixed template: all of it is checked against
+/// what this service is set to allow.
+#[derive(Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Wanted {
+    /// The job the sandbox works for, which decides what it may ask for here.
+    #[serde(default)]
+    job: String,
+    /// One of the tiers this service knows. Empty: `standard`.
+    #[serde(default)]
+    model: String,
+    /// Use the subscription and not the gateway.
+    #[serde(default)]
+    subscription: bool,
+    /// Reach hosts the router has no route for.
+    #[serde(default)]
+    open: bool,
+}
+
+/// A sandbox as this service will make it.
+#[derive(Debug, PartialEq)]
+struct Granted {
+    job: String,
+    /// Tier and model.
+    model: Option<(String, String)>,
+    small_model: Option<String>,
+    subscription: bool,
+    open: bool,
+}
+
 impl Settings {
+    fn grant(&self, wanted: &Wanted) -> Result<Granted, String> {
+        let plain = |text: &str| {
+            text.len() <= 63
+                && text
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+                && !text.starts_with(['-', '_', '.'])
+                && !text.ends_with(['-', '_', '.'])
+        };
+        if !plain(&wanted.job) {
+            return Err("the job's name must be letters, digits, '-', '_' and '.'".into());
+        }
+        let may = |jobs: &[String]| {
+            jobs.iter()
+                .any(|job| job == "*" || (!wanted.job.is_empty() && *job == wanted.job))
+        };
+        // Without a gateway route the subscription is all there is.
+        let subscription = wanted.subscription || self.gateway_route.is_empty();
+        if wanted.subscription && !may(&self.subscription_jobs) {
+            return Err("this job may not use the subscription".into());
+        }
+        if wanted.open && !may(&self.open_jobs) {
+            return Err("this job may not run with open network access".into());
+        }
+        let model_of = |tier: &str| {
+            self.models
+                .iter()
+                .find(|(name, _)| name == tier)
+                .map(|(_, model)| model.clone())
+        };
+        let tier = if wanted.model.is_empty() {
+            "standard"
+        } else {
+            &wanted.model
+        };
+        let model = match model_of(tier) {
+            Some(model) => Some((tier.to_string(), model)),
+            None if wanted.model.is_empty() => None,
+            None => return Err(format!("no model is set for the tier '{tier}'")),
+        };
+        Ok(Granted {
+            job: wanted.job.clone(),
+            model,
+            small_model: model_of("small"),
+            subscription,
+            open: wanted.open,
+        })
+    }
+
     fn from_env() -> Result<Self, String> {
         let number = |name: &str, default: &str| {
             setting(name, default)
@@ -79,6 +176,17 @@ impl Settings {
             max_workspace_bytes: number("GOOSE_SPAWNER_MAX_WORKSPACE_BYTES", "1073741824")?,
             node: setting("GOOSE_SPAWNER_NODE", ""),
             cache_claim: setting("GOOSE_SPAWNER_CACHE_CLAIM", ""),
+            gateway_route: setting("GOOSE_SPAWNER_GATEWAY_ROUTE", ""),
+            subscription_jobs: listed("GOOSE_SPAWNER_SUBSCRIPTION_JOBS"),
+            open_jobs: listed("GOOSE_SPAWNER_OPEN_JOBS"),
+            models: listed("GOOSE_SPAWNER_MODELS")
+                .iter()
+                .map(|pair| {
+                    pair.split_once('=')
+                        .map(|(tier, model)| (tier.to_string(), model.to_string()))
+                        .ok_or("GOOSE_SPAWNER_MODELS must be tier=model pairs".to_string())
+                })
+                .collect::<Result<_, _>>()?,
             kubectl_args: setting("GOOSE_SPAWNER_KUBECTL_ARGS", "")
                 .split_whitespace()
                 .map(str::to_string)
@@ -104,10 +212,20 @@ impl Settings {
 #[derive(Debug, Deserialize, PartialEq)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 enum Request {
-    Create { workspace_bytes: u64 },
-    Attach { id: String },
-    Get { id: String },
-    Delete { id: String },
+    Create {
+        workspace_bytes: u64,
+        #[serde(flatten)]
+        wanted: Wanted,
+    },
+    Attach {
+        id: String,
+    },
+    Get {
+        id: String,
+    },
+    Delete {
+        id: String,
+    },
 }
 
 impl Request {
@@ -163,7 +281,7 @@ fn reserved_memory(limit: &str) -> &str {
     }
 }
 
-fn pod(settings: &Settings, id: &str, router: IpAddr) -> serde_json::Value {
+fn pod(settings: &Settings, id: &str, router: IpAddr, granted: &Granted) -> serde_json::Value {
     let routes = format!("http://{router}:8080");
     let proxy = format!("http://{router}:8081");
     let no_proxy = format!("{router},localhost,127.0.0.1");
@@ -203,8 +321,6 @@ fn pod(settings: &Settings, id: &str, router: IpAddr) -> serde_json::Value {
                     {"name": "https_proxy", "value": proxy},
                     {"name": "NO_PROXY", "value": no_proxy},
                     {"name": "no_proxy", "value": no_proxy},
-                    {"name": "ANTHROPIC_BASE_URL", "value": format!("{routes}/anthropic")},
-                    {"name": "ANTHROPIC_HOST", "value": format!("{routes}/anthropic")},
                 ],
                 "securityContext": {
                     "allowPrivilegeEscalation": false,
@@ -232,6 +348,49 @@ fn pod(settings: &Settings, id: &str, router: IpAddr) -> serde_json::Value {
             ],
         },
     });
+    let mut env = |name: &str, value: &str| {
+        if let Some(env) = pod["spec"]["containers"][0]["env"].as_array_mut() {
+            env.push(json!({"name": name, "value": value}));
+        }
+    };
+    // The agent sends a placeholder for the one credential its route swaps; the other
+    // kind is emptied so the image's own setting cannot choose for it.
+    let (route, key, token) = if granted.subscription {
+        ("anthropic", "", "placeholder-replaced-by-router")
+    } else {
+        (
+            settings.gateway_route.as_str(),
+            "placeholder-replaced-by-router",
+            "",
+        )
+    };
+    let model_route = format!("{routes}/{route}");
+    env("ANTHROPIC_BASE_URL", &model_route);
+    env("ANTHROPIC_HOST", &model_route);
+    env("ANTHROPIC_API_KEY", key);
+    env("CLAUDE_CODE_OAUTH_TOKEN", token);
+    if let Some((_, model)) = &granted.model {
+        env("ANTHROPIC_MODEL", model);
+    }
+    if let Some(small) = &granted.small_model {
+        env("ANTHROPIC_SMALL_FAST_MODEL", small);
+        env("ANTHROPIC_DEFAULT_HAIKU_MODEL", small);
+    }
+    // The router tells sandboxes apart by these.
+    let labels = &mut pod["metadata"]["labels"];
+    labels["goose/billing"] = if granted.subscription {
+        "subscription"
+    } else {
+        "gateway"
+    }
+    .into();
+    labels["goose/network"] = if granted.open { "open" } else { "routes" }.into();
+    if !granted.job.is_empty() {
+        labels["goose/job"] = granted.job.as_str().into();
+    }
+    if let Some((tier, _)) = &granted.model {
+        labels["goose/model"] = tier.as_str().into();
+    }
     if !settings.node.is_empty() {
         pod["spec"]["nodeSelector"] = json!({"kubernetes.io/hostname": settings.node});
         pod["spec"]["tolerations"] = json!([{"operator": "Exists"}]);
@@ -294,6 +453,7 @@ async fn delete(settings: &Settings, id: &str) -> Result<(), String> {
 async fn create(
     settings: &Settings,
     workspace_bytes: u64,
+    granted: &Granted,
     reader: &mut BufReader<OwnedReadHalf>,
 ) -> Result<String, String> {
     if workspace_bytes > settings.max_workspace_bytes {
@@ -310,7 +470,7 @@ async fn create(
     }
 
     let id = uuid::Uuid::new_v4().hyphenated().to_string();
-    let manifest = pod(settings, &id, router_address(settings).await?).to_string();
+    let manifest = pod(settings, &id, router_address(settings).await?, granted).to_string();
     let mut child = settings
         .in_sandboxes()
         .args(["create", "-f", "-"])
@@ -469,8 +629,14 @@ async fn connection(stream: TcpStream, peer: SocketAddr, settings: Arc<Settings>
     let mut sandbox_address = None;
     let result = match request {
         Err(error) => Err(error),
-        Ok(Request::Create { workspace_bytes }) => {
-            let created = create(&settings, workspace_bytes, &mut reader).await;
+        Ok(Request::Create {
+            workspace_bytes,
+            wanted,
+        }) => {
+            let created = match settings.grant(&wanted) {
+                Ok(granted) => create(&settings, workspace_bytes, &granted, &mut reader).await,
+                Err(refused) => Err(refused),
+            };
             if let Ok(created) = &created {
                 id = Some(created.clone());
                 sandbox_address = address(&settings, created).await;
@@ -535,7 +701,22 @@ mod tests {
         assert_eq!(
             parse(r#"{"op":"create","workspace_bytes":42}"#),
             Ok(Request::Create {
-                workspace_bytes: 42
+                workspace_bytes: 42,
+                wanted: Wanted::default(),
+            })
+        );
+        assert_eq!(
+            parse(
+                r#"{"op":"create","workspace_bytes":1,"job":"briefs","model":"small","subscription":true}"#
+            ),
+            Ok(Request::Create {
+                workspace_bytes: 1,
+                wanted: Wanted {
+                    job: "briefs".into(),
+                    model: "small".into(),
+                    subscription: true,
+                    open: false,
+                },
             })
         );
         let with_id = |op: &str| parse(&format!(r#"{{"op":"{op}","id":"{ID}"}}"#));
@@ -588,10 +769,11 @@ mod tests {
     #[test]
     fn the_pod_goes_to_the_named_node_only_when_one_is_named() {
         let mut settings = Settings::from_env().unwrap();
-        let anywhere = pod(&settings, ID, "10.0.0.7".parse().unwrap());
+        let granted = settings.grant(&Wanted::default()).unwrap();
+        let anywhere = pod(&settings, ID, "10.0.0.7".parse().unwrap(), &granted);
         assert!(anywhere["spec"].get("nodeSelector").is_none());
         settings.node = "worker-2".to_string();
-        let pinned = pod(&settings, ID, "10.0.0.7".parse().unwrap());
+        let pinned = pod(&settings, ID, "10.0.0.7".parse().unwrap(), &granted);
         assert_eq!(
             pinned["spec"]["nodeSelector"]["kubernetes.io/hostname"],
             "worker-2"
@@ -602,10 +784,11 @@ mod tests {
     #[test]
     fn the_pod_reads_the_build_cache_where_there_is_one() {
         let mut settings = Settings::from_env().unwrap();
-        let without = pod(&settings, ID, "10.0.0.7".parse().unwrap());
+        let granted = settings.grant(&Wanted::default()).unwrap();
+        let without = pod(&settings, ID, "10.0.0.7".parse().unwrap(), &granted);
         assert_eq!(without["spec"]["volumes"].as_array().unwrap().len(), 3);
         settings.cache_claim = "build-cache".to_string();
-        let with = pod(&settings, ID, "10.0.0.7".parse().unwrap());
+        let with = pod(&settings, ID, "10.0.0.7".parse().unwrap(), &granted);
         let volume = &with["spec"]["volumes"][3];
         assert_eq!(volume["persistentVolumeClaim"]["claimName"], "build-cache");
         assert_eq!(volume["persistentVolumeClaim"]["readOnly"], true);
@@ -617,7 +800,8 @@ mod tests {
     #[test]
     fn the_pod_is_locked_down_and_knows_only_the_router() {
         let settings = Settings::from_env().unwrap();
-        let pod = pod(&settings, ID, "10.0.0.7".parse().unwrap());
+        let granted = settings.grant(&Wanted::default()).unwrap();
+        let pod = pod(&settings, ID, "10.0.0.7".parse().unwrap(), &granted);
         assert_eq!(pod["metadata"]["name"], format!("goose-sandbox-{ID}"));
         let spec = &pod["spec"];
         assert_eq!(spec["automountServiceAccountToken"], false);
@@ -645,5 +829,103 @@ mod tests {
         for volume in spec["volumes"].as_array().unwrap() {
             assert!(volume["emptyDir"]["sizeLimit"].is_string());
         }
+    }
+
+    fn env_of(pod: &serde_json::Value, name: &str) -> Option<String> {
+        pod["spec"]["containers"][0]["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == name)
+            .map(|entry| entry["value"].as_str().unwrap().to_string())
+    }
+
+    fn gateway_settings() -> Settings {
+        let mut settings = Settings::from_env().unwrap();
+        settings.gateway_route = "model".into();
+        settings.subscription_jobs = vec!["briefs".into()];
+        settings.models = vec![
+            ("small".into(), "little-1".into()),
+            ("standard".into(), "middle-1".into()),
+        ];
+        settings
+    }
+
+    #[test]
+    fn a_sandbox_uses_the_gateway_unless_its_job_is_let_onto_the_subscription() {
+        let settings = gateway_settings();
+        let wanted = |job: &str, subscription: bool| Wanted {
+            job: job.into(),
+            subscription,
+            ..Wanted::default()
+        };
+        let router = "10.0.0.7".parse().unwrap();
+
+        let default = settings.grant(&wanted("anything", false)).unwrap();
+        let default = pod(&settings, ID, router, &default);
+        assert_eq!(
+            env_of(&default, "ANTHROPIC_BASE_URL").unwrap(),
+            "http://10.0.0.7:8080/model"
+        );
+        assert_eq!(env_of(&default, "CLAUDE_CODE_OAUTH_TOKEN").unwrap(), "");
+        assert!(!env_of(&default, "ANTHROPIC_API_KEY").unwrap().is_empty());
+        assert_eq!(default["metadata"]["labels"]["goose/billing"], "gateway");
+        assert_eq!(default["metadata"]["labels"]["goose/job"], "anything");
+
+        let listed = settings.grant(&wanted("briefs", true)).unwrap();
+        let listed = pod(&settings, ID, router, &listed);
+        assert_eq!(
+            env_of(&listed, "ANTHROPIC_BASE_URL").unwrap(),
+            "http://10.0.0.7:8080/anthropic"
+        );
+        assert_eq!(env_of(&listed, "ANTHROPIC_API_KEY").unwrap(), "");
+        assert_eq!(
+            listed["metadata"]["labels"]["goose/billing"],
+            "subscription"
+        );
+
+        assert!(settings.grant(&wanted("anything", true)).is_err());
+        assert!(settings.grant(&wanted("", true)).is_err());
+        assert!(settings.grant(&wanted("not a name", false)).is_err());
+    }
+
+    #[test]
+    fn a_sandbox_gets_the_model_of_its_tier() {
+        let settings = gateway_settings();
+        let tier = |model: &str| Wanted {
+            model: model.into(),
+            ..Wanted::default()
+        };
+        let router = "10.0.0.7".parse().unwrap();
+        let standard = pod(&settings, ID, router, &settings.grant(&tier("")).unwrap());
+        assert_eq!(env_of(&standard, "ANTHROPIC_MODEL").unwrap(), "middle-1");
+        assert_eq!(
+            env_of(&standard, "ANTHROPIC_SMALL_FAST_MODEL").unwrap(),
+            "little-1"
+        );
+        let small = pod(
+            &settings,
+            ID,
+            router,
+            &settings.grant(&tier("small")).unwrap(),
+        );
+        assert_eq!(env_of(&small, "ANTHROPIC_MODEL").unwrap(), "little-1");
+        assert_eq!(small["metadata"]["labels"]["goose/model"], "small");
+        assert!(settings.grant(&tier("large")).is_err());
+    }
+
+    #[test]
+    fn open_network_access_is_only_for_listed_jobs() {
+        let mut settings = gateway_settings();
+        let open = |job: &str| Wanted {
+            job: job.into(),
+            open: true,
+            ..Wanted::default()
+        };
+        assert!(settings.grant(&open("research")).is_err());
+        settings.open_jobs = vec!["research".into()];
+        let granted = settings.grant(&open("research")).unwrap();
+        let pod = pod(&settings, ID, "10.0.0.7".parse().unwrap(), &granted);
+        assert_eq!(pod["metadata"]["labels"]["goose/network"], "open");
     }
 }

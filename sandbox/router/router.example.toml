@@ -150,3 +150,36 @@ inject = [
 # allow = [{ methods = ["POST", "GET", "DELETE"], path_prefix = "/" }]
 # inject = [{ header = "authorization", value_prefix = "Bearer ", file = "/secrets/tools-token" }]
 # log_jsonrpc_calls = true
+
+# --- Routes kept for some pods -------------------------------------------------------
+#
+# With a [cluster] section the router asks the cluster which pod holds the address a
+# request comes from (it needs to read pods; see k8s/router.yaml), and a route can name
+# its callers by namespace, service account and labels. The spawner labels each sandbox
+# with what it was granted: goose/billing (gateway or subscription), goose/network
+# (routes or open), goose/job and goose/model.
+#
+# [cluster]
+# listen = "0.0.0.0:8084"        # routes for any pod of the cluster; every route
+# proxy_listen = "0.0.0.0:8085"  # there must name its callers
+#
+# The model for sandboxes by default (deploy with GOOSE_SANDBOX_GATEWAY_ROUTE=model):
+# [[route]]
+# name = "model"
+# prefix = "/model"
+# upstream = "https://gateway.example/anthropic"
+# allow = [{ methods = ["POST"], path_prefix = "/v1/messages" }]
+# inject = [{ header = "x-api-key", file = "/secrets/gateway-api-key" }]
+#
+# And the subscription only for sandboxes the spawner let onto it: add to that route
+# callers = [{ namespace = "goose-sandbox", labels = { "goose/billing" = "subscription" } }]
+#
+# A route for some other workload of the cluster:
+# [[route]]
+# name = "tickets"
+# for = "cluster"
+# prefix = "/tickets"
+# upstream = "https://tickets.example/api"
+# callers = [{ namespace = "tools", service_account = "sync" }]
+# allow = [{ methods = ["GET"], path_prefix = "/" }]
+# inject = [{ header = "authorization", value_prefix = "Bearer ", file = "/secrets/tickets" }]

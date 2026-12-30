@@ -139,7 +139,9 @@ apiVersion: v1
 kind: Pod
 metadata:
   name: $name
-  labels: {app: goose-sandbox}
+  # This launcher always uses the subscription route, which the router may keep for
+  # sandboxes that say so.
+  labels: {app: goose-sandbox, goose/billing: subscription}
 spec:
   restartPolicy: Never
   activeDeadlineSeconds: ${GOOSE_SANDBOX_DEADLINE:-14400}

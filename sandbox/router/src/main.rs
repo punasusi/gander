@@ -23,6 +23,10 @@
 //!
 //! A sandbox is known by the address it calls from, which is its pod's. A route may limit
 //! how many requests one sandbox, and all of them together, may send through it.
+//!
+//! Where the router may ask the cluster which pod holds an address, a route can name its
+//! `callers`: the namespace, service account or labels a pod must have. Other pods of the
+//! cluster have listeners of their own, and every route there names its callers.
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
@@ -48,6 +52,8 @@ struct Config {
     authority_key: Option<String>,
     /// Listeners for the parent goose. Only routes marked `for = "parent"` answer there.
     parent: Option<Listeners>,
+    /// Lets routes name their `callers`, and gives the cluster's other pods listeners.
+    cluster: Option<Cluster>,
     #[serde(default, rename = "route")]
     routes: Vec<Route>,
 }
@@ -59,6 +65,16 @@ struct Listeners {
     proxy_listen: Option<SocketAddr>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Cluster {
+    listen: Option<SocketAddr>,
+    proxy_listen: Option<SocketAddr>,
+    /// Where to ask which pod holds an address. Defaults to the cluster the router runs in.
+    #[serde(default)]
+    api: pods::Api,
+}
+
 /// Who a route is for, which is decided by the listener a request arrived at.
 #[derive(Deserialize, Default, Clone, Copy, PartialEq, Debug)]
 #[serde(rename_all = "lowercase")]
@@ -66,6 +82,8 @@ pub enum Audience {
     #[default]
     Sandbox,
     Parent,
+    /// Any pod of the cluster that one of the route's `callers` describes.
+    Cluster,
 }
 
 #[derive(Deserialize)]
@@ -74,6 +92,10 @@ struct Route {
     name: String,
     #[serde(default, rename = "for")]
     audience: Audience,
+    /// Only pods that one of these describes may use the route. Empty means whoever can
+    /// reach the route's listener.
+    #[serde(default)]
+    callers: Vec<pods::Caller>,
     /// Requests under this path go to `upstream`, with the prefix removed.
     prefix: Option<String>,
     /// Requests the sandbox makes to this host through the proxy belong to this route.
@@ -453,6 +475,7 @@ struct Router {
     config: Config,
     client: reqwest::Client,
     authority: Authority,
+    pods: Option<pods::Pods>,
     usage: Mutex<Usage>,
     /// Tokens got as a GitHub App, by app and repository, with when each was got.
     app_tokens: tokio::sync::Mutex<HashMap<String, (String, Instant)>>,
@@ -521,6 +544,11 @@ fn under(path: &str, prefix: &str) -> bool {
 }
 
 impl Route {
+    fn open_to(&self, caller: Option<&pods::Pod>) -> bool {
+        self.callers.is_empty()
+            || caller.is_some_and(|pod| self.callers.iter().any(|caller| caller.matches(pod)))
+    }
+
     fn rule(&self, method: &str, path: &str) -> Option<&Rule> {
         self.allow.iter().find(|rule| {
             (rule.methods.is_empty() || rule.methods.iter().any(|m| m.eq_ignore_ascii_case(method)))
@@ -595,6 +623,7 @@ impl Router {
         &self,
         audience: Audience,
         client: IpAddr,
+        caller: Option<&pods::Pod>,
         request: Request,
     ) -> Result<(String, Response), Refusal> {
         let path = request.uri().path().to_string();
@@ -605,7 +634,7 @@ impl Router {
             .config
             .routes
             .iter()
-            .filter(|route| route.audience == audience)
+            .filter(|route| route.audience == audience && route.open_to(caller))
             .filter_map(|route| Some((route, route.prefix.as_deref()?)))
             .find(|(_, prefix)| under(&path, prefix))
             .ok_or(Refusal::NoRoute)?;
@@ -620,6 +649,7 @@ impl Router {
         &self,
         audience: Audience,
         client: IpAddr,
+        caller: Option<&pods::Pod>,
         host: &str,
         request: Request,
     ) -> Result<(String, Response), Refusal> {
@@ -630,7 +660,10 @@ impl Router {
         // Several routes may share a host, one per repository say: the one whose rules
         // allow the request takes it.
         let method = request.method().as_str();
-        let routes = || self.routes_for_host(audience, host);
+        let routes = || {
+            self.routes_for_host(audience, host)
+                .filter(|route| route.open_to(caller))
+        };
         let route = routes()
             .find(|route| route.rule(method, &path).is_some())
             .or_else(|| routes().next())
@@ -770,6 +803,19 @@ impl Router {
         Ok((route.name.clone(), response))
     }
 
+    /// The pod a request comes from, asked for only where some route cares.
+    async fn caller(&self, audience: Audience, address: IpAddr) -> Option<Arc<pods::Pod>> {
+        let cares = self
+            .config
+            .routes
+            .iter()
+            .any(|route| route.audience == audience && !route.callers.is_empty());
+        match &self.pods {
+            Some(pods) if cares => pods.at(address).await,
+            _ => None,
+        }
+    }
+
     /// Answers one request and writes its line in the audit log: who asked for what, and
     /// what happened. Never headers or bodies, but for what a route's `log_jsonrpc_calls`
     /// takes from a body.
@@ -782,9 +828,11 @@ impl Router {
     ) -> Response {
         let method = request.method().to_string();
         let path = request.uri().path().to_string();
+        let caller = self.caller(audience, peer.ip()).await;
+        let pod = caller.as_deref();
         let result = match host {
-            Some(host) => self.by_host(audience, peer.ip(), host, request).await,
-            None => self.by_path(audience, peer.ip(), request).await,
+            Some(host) => self.by_host(audience, peer.ip(), pod, host, request).await,
+            None => self.by_path(audience, peer.ip(), pod, request).await,
         };
         let (route, status, refused) = match &result {
             Ok((route, response)) => (Some(route.clone()), response.status(), None),
@@ -799,6 +847,7 @@ impl Router {
             status,
             refused,
             called,
+            caller: pod.map(|pod| format!("{}/{}", pod.namespace, pod.name)),
         };
         audit(peer, host, &method, &path, route, outcome);
         match result {
@@ -813,6 +862,7 @@ struct Outcome {
     status: StatusCode,
     refused: Option<String>,
     called: Option<String>,
+    caller: Option<String>,
 }
 
 fn audit(
@@ -828,6 +878,7 @@ fn audit(
         serde_json::json!({
             "ts": SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
             "client": peer.ip().to_string(),
+            "caller": outcome.caller,
             "host": host,
             "method": method,
             "path": path,
@@ -890,6 +941,18 @@ impl Config {
                     ))
                 }
             }
+            if !route.callers.is_empty() && self.cluster.is_none() {
+                return Err(format!(
+                    "route '{}': callers need a [cluster] section",
+                    route.name
+                ));
+            }
+            if route.audience == Audience::Cluster && route.callers.is_empty() {
+                return Err(format!(
+                    "route '{}': a route for the cluster must name its callers",
+                    route.name
+                ));
+            }
             for inject in &route.inject {
                 let sources = [
                     inject.file.is_some(),
@@ -932,7 +995,7 @@ impl Route {
     }
 }
 
-fn router(config: Config) -> Result<Arc<Router>, Box<dyn std::error::Error>> {
+fn router(mut config: Config) -> Result<Arc<Router>, Box<dyn std::error::Error>> {
     config.check()?;
     // Redirects are not followed: a credential must never travel to a host the route
     // does not name.
@@ -947,10 +1010,22 @@ fn router(config: Config) -> Result<Arc<Router>, Box<dyn std::error::Error>> {
         }
         None => Authority::new(None)?,
     };
+    let pods = match config.cluster.take() {
+        Some(cluster) => {
+            let pods = pods::Pods::new(cluster.api)?;
+            config.cluster = Some(Cluster {
+                api: pods::Api::default(),
+                ..cluster
+            });
+            Some(pods)
+        }
+        None => None,
+    };
     Ok(Arc::new(Router {
         config,
         client,
         authority,
+        pods,
         usage: Mutex::default(),
         app_tokens: tokio::sync::Mutex::default(),
     }))
@@ -981,21 +1056,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::spawn(proxy::serve(listener, router.clone(), Audience::Sandbox));
     }
     let parent = router.config.parent.as_ref();
-    if let Some(proxy_listen) = parent.and_then(|parent| parent.proxy_listen) {
-        let listener = tokio::net::TcpListener::bind(proxy_listen).await?;
-        eprintln!("goose-sandbox-router proxying for the parent on {proxy_listen}");
-        tokio::spawn(proxy::serve(listener, router.clone(), Audience::Parent));
-    }
-    if let Some(listen) = parent.and_then(|parent| parent.listen) {
-        let listener = tokio::net::TcpListener::bind(listen).await?;
-        eprintln!("goose-sandbox-router listening for the parent on {listen}");
-        let app = app(router.clone(), Audience::Parent);
-        tokio::spawn(async move {
-            let service = app.into_make_service_with_connect_info::<SocketAddr>();
-            if let Err(error) = axum::serve(listener, service).await {
-                eprintln!("goose-sandbox-router: parent listener: {error}");
-            }
-        });
+    let cluster = router.config.cluster.as_ref();
+    let others = [
+        (
+            Audience::Parent,
+            "the parent",
+            parent.and_then(|parent| parent.listen),
+            parent.and_then(|parent| parent.proxy_listen),
+        ),
+        (
+            Audience::Cluster,
+            "the cluster",
+            cluster.and_then(|cluster| cluster.listen),
+            cluster.and_then(|cluster| cluster.proxy_listen),
+        ),
+    ];
+    for (audience, whom, listen, proxy_listen) in others {
+        if let Some(proxy_listen) = proxy_listen {
+            let listener = tokio::net::TcpListener::bind(proxy_listen).await?;
+            eprintln!("goose-sandbox-router proxying for {whom} on {proxy_listen}");
+            tokio::spawn(proxy::serve(listener, router.clone(), audience));
+        }
+        if let Some(listen) = listen {
+            let listener = tokio::net::TcpListener::bind(listen).await?;
+            eprintln!("goose-sandbox-router listening for {whom} on {listen}");
+            let app = app(router.clone(), audience);
+            tokio::spawn(async move {
+                let service = app.into_make_service_with_connect_info::<SocketAddr>();
+                if let Err(error) = axum::serve(listener, service).await {
+                    eprintln!("goose-sandbox-router: listener for {whom}: {error}");
+                }
+            });
+        }
     }
     let app = app(router, Audience::Sandbox);
     let listener = tokio::net::TcpListener::bind(listen).await?;
@@ -1013,6 +1105,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+mod pods;
 mod proxy;
 use proxy::Authority;
 

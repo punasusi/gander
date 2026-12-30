@@ -62,6 +62,11 @@ spec:
             - {name: GOOSE_SPAWNER_CPU, value: "2"}
             - {name: GOOSE_SPAWNER_MEMORY, value: 4Gi}
             - {name: GOOSE_SPAWNER_WORKSPACE_SIZE, value: 2Gi}
+            # What a request may ask for, and no more (up.sh fills these in).
+            - {name: GOOSE_SPAWNER_GATEWAY_ROUTE, value: ""}
+            - {name: GOOSE_SPAWNER_MODELS, value: ""}
+            - {name: GOOSE_SPAWNER_SUBSCRIPTION_JOBS, value: ""}
+            - {name: GOOSE_SPAWNER_OPEN_JOBS, value: ""}
             - {name: HOME, value: /tmp}
           securityContext:
             allowPrivilegeEscalation: false
