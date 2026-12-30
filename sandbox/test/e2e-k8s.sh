@@ -336,6 +336,21 @@ ROUTE
     check "starts a sandbox from its own template" "$(admin -n goose-spawner get deployment goose-spawner -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="GOOSE_SPAWNER_IMAGE")].value}')" "$(spec '{.spec.containers[0].image}')"
     check "the sandbox has no service account token" false "$(spec '{.spec.automountServiceAccountToken}')"
     check "the sandbox's root filesystem is read-only" true "$(spec '{.spec.containers[0].securityContext.readOnlyRootFilesystem}')"
+    setting() { admin -n goose-spawner get deployment goose-spawner -o jsonpath="{.spec.template.spec.containers[0].env[?(@.name==\"GOOSE_SPAWNER_$1\")].value}"; }
+    gateway=$(setting GATEWAY_ROUTE)
+    if [ -n "$gateway" ]; then
+      check "the sandbox is set to the gateway, not the subscription" "gateway http://$router:8080/$gateway" \
+        "$(spec '{.metadata.labels.goose/billing}') $(spec '{.spec.containers[0].env[?(@.name=="ANTHROPIC_BASE_URL")].value}')"
+      admin -n goose-sandbox wait --for=condition=Ready "pod/goose-sandbox-$id" --timeout=120s >/dev/null 2>&1 || true
+      from_it() { admin -n goose-sandbox exec "goose-sandbox-$id" -- curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST "http://$router:8080/$1/v1/messages" -H content-type:application/json -d '{}' 2>/dev/null; }
+      check "and the subscription route is closed to it" 403 "$(from_it anthropic)"
+      case $(from_it "$gateway") in 403 | 000) check "and the gateway route is open to it" open closed ;; *) check "and the gateway route is open to it" open open ;; esac
+      [ -n "$(setting SUBSCRIPTION_JOBS)" ] ||
+        check "will not put a job that is not listed on the subscription" refused "$(refused '{"op":"create","workspace_bytes":0,"job":"e2e","subscription":true}')"
+      [ -n "$(setting OPEN_JOBS)" ] ||
+        check "will not give a job that is not listed open network access" refused "$(refused '{"op":"create","workspace_bytes":0,"job":"e2e","open":true}')"
+      check "will not take a model tier it has no model for" refused "$(refused '{"op":"create","workspace_bytes":0,"model":"no-such-tier"}')"
+    fi
     spawn "{\"op\":\"delete\",\"id\":\"$id\"}" >/dev/null
     check "removes it when asked" yes "$(pod_gone "$id" 40)"
   else

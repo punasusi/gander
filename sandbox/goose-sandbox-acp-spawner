@@ -6,6 +6,13 @@
 # Selected with GOOSE_SANDBOX_BACKEND=spawner; takes the same arguments as goose-sandbox-acp.
 #
 #   GOOSE_SANDBOX_SPAWNER    host:port of the spawner
+#   GOOSE_SANDBOX_JOB        the job this work belongs to, which decides what the spawner
+#                            lets it ask for below
+#   GOOSE_SANDBOX_MODEL      the model tier: small, standard or large
+#   GOOSE_SANDBOX_BILLING    `subscription` to use it and not the gateway
+#   GOOSE_SANDBOX_NETWORK    `open` to reach hosts the router has no route for
+#                            Each of these four may also be set for one working copy:
+#                            `git config goose.sandbox.job NAME` and so on.
 #   GOOSE_SANDBOX_INCLUDE    git-ignored paths to send into the sandbox all the same
 #                            (see goose-sandbox-pack); other ignored files stay behind
 #   GOOSE_SANDBOX_STATE_DIR  where patches are kept
@@ -105,7 +112,21 @@ git --git-dir="$run_dir/baseline.git" --work-tree="$src" \
 
 "$(dirname "$self")/goose-sandbox-pack" "$run_dir/baseline.git" "$src" "$run_dir/workspace.tar"
 size=$(stat -c %s "$run_dir/workspace.tar")
-if ! ask "{\"op\":\"create\",\"workspace_bytes\":$size}" "$run_dir/workspace.tar"; then
+# What this work asks of its sandbox: from the environment, or else the working copy.
+wanted() {
+  local value=$1
+  [ -n "$value" ] || value=$(git -C "$src" config --get "goose.sandbox.$2" 2>/dev/null || true)
+  [[ $value =~ ^[A-Za-z0-9._-]*$ ]] || { echo "goose-sandbox: goose.sandbox.$2 is not a plain name" >&2; exit 1; }
+  printf '%s' "$value"
+}
+job=$(wanted "${GOOSE_SANDBOX_JOB:-}" job)
+model=$(wanted "${GOOSE_SANDBOX_MODEL:-}" model)
+billing=$(wanted "${GOOSE_SANDBOX_BILLING:-}" billing)
+network=$(wanted "${GOOSE_SANDBOX_NETWORK:-}" network)
+create="{\"op\":\"create\",\"workspace_bytes\":$size,\"job\":\"$job\",\"model\":\"$model\""
+[ "$billing" != subscription ] || create+=',"subscription":true'
+[ "$network" != open ] || create+=',"open":true'
+if ! ask "$create}" "$run_dir/workspace.tar"; then
   echo "goose-sandbox: the spawner refused: $answer" >&2
   exit 1
 fi

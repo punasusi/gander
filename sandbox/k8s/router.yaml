@@ -14,6 +14,31 @@ metadata:
   labels:
     pod-security.kubernetes.io/enforce: restricted
 ---
+# The router may ask which pod holds an address, so that a route can be kept for the
+# pods its `callers` describe. It reads pods and nothing else.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: goose-router
+  namespace: goose-router
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: goose-router-pod-reader
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: goose-router-pod-reader
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: goose-router-pod-reader}
+subjects:
+  - {kind: ServiceAccount, name: goose-router, namespace: goose-router}
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -29,7 +54,7 @@ spec:
     metadata:
       labels: {app: goose-router}
     spec:
-      automountServiceAccountToken: false
+      serviceAccountName: goose-router
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -43,6 +68,8 @@ spec:
             - {containerPort: 8081} # HTTPS proxy, for sandboxes
             - {containerPort: 8082} # routes, for the parent
             - {containerPort: 8083} # HTTPS proxy, for the parent
+            - {containerPort: 8084} # routes, for other pods of the cluster
+            - {containerPort: 8085} # HTTPS proxy, for other pods of the cluster
           readinessProbe:
             httpGet: {path: /ca.pem, port: 8080}
             periodSeconds: 5
@@ -55,10 +82,13 @@ spec:
             capabilities: {drop: [ALL]}
           volumeMounts:
             - {name: config, mountPath: /etc/goose-sandbox, readOnly: true}
+            - {name: routes, mountPath: /etc/goose-sandbox/routes.d, readOnly: true}
             - {name: secrets, mountPath: /secrets, readOnly: true}
       volumes:
         - name: config
           configMap: {name: goose-router-config}
+        - name: routes
+          configMap: {name: goose-router-routes, optional: true}
         - name: secrets
           secret: {secretName: goose-router-secrets}
 ---
@@ -74,6 +104,8 @@ spec:
     - {name: proxy, port: 8081, targetPort: 8081}
     - {name: parent-routes, port: 8082, targetPort: 8082}
     - {name: parent-proxy, port: 8083, targetPort: 8083}
+    - {name: cluster-routes, port: 8084, targetPort: 8084}
+    - {name: cluster-proxy, port: 8085, targetPort: 8085}
 ---
 # Sandboxes may talk to the router and to nothing else: no DNS, no API server, no
 # other pods. They are given the router's address, not its name.
@@ -96,8 +128,9 @@ spec:
         - {protocol: TCP, port: 8080}
         - {protocol: TCP, port: 8081}
 ---
-# Only sandboxes and the parent may reach the router, each on its own listeners: the
-# routes that answer on the parent's are closed to sandboxes.
+# Sandboxes and the parent reach the router each on its own listeners: the routes that
+# answer on the parent's are closed to sandboxes. Any pod may reach the third pair, where
+# every route names the pods it is for.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -120,6 +153,11 @@ spec:
       ports:
         - {protocol: TCP, port: 8082}
         - {protocol: TCP, port: 8083}
+    - from:
+        - namespaceSelector: {}
+      ports:
+        - {protocol: TCP, port: 8084}
+        - {protocol: TCP, port: 8085}
 ---
 # Caps what all sandboxes together may take from the cluster. Every sandbox pod must
 # state its limits to be admitted, which the launcher does. The totals are ten sandboxes

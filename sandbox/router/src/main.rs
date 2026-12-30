@@ -23,6 +23,10 @@
 //!
 //! A sandbox is known by the address it calls from, which is its pod's. A route may limit
 //! how many requests one sandbox, and all of them together, may send through it.
+//!
+//! Where the router may ask the cluster which pod holds an address, a route can name its
+//! `callers`: the namespace, service account or labels a pod must have. Other pods of the
+//! cluster have listeners of their own, and every route there names its callers.
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
@@ -48,6 +52,19 @@ struct Config {
     authority_key: Option<String>,
     /// Listeners for the parent goose. Only routes marked `for = "parent"` answer there.
     parent: Option<Listeners>,
+    /// Lets routes name their `callers`, and gives the cluster's other pods listeners.
+    cluster: Option<Cluster>,
+    /// A folder whose `*.toml` files each hold more routes, so that a service can be
+    /// added as a file of its own.
+    routes_dir: Option<String>,
+    #[serde(default, rename = "route")]
+    routes: Vec<Route>,
+}
+
+/// A file of the routes folder.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MoreRoutes {
     #[serde(default, rename = "route")]
     routes: Vec<Route>,
 }
@@ -59,6 +76,16 @@ struct Listeners {
     proxy_listen: Option<SocketAddr>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Cluster {
+    listen: Option<SocketAddr>,
+    proxy_listen: Option<SocketAddr>,
+    /// Where to ask which pod holds an address. Defaults to the cluster the router runs in.
+    #[serde(default)]
+    api: pods::Api,
+}
+
 /// Who a route is for, which is decided by the listener a request arrived at.
 #[derive(Deserialize, Default, Clone, Copy, PartialEq, Debug)]
 #[serde(rename_all = "lowercase")]
@@ -66,6 +93,8 @@ pub enum Audience {
     #[default]
     Sandbox,
     Parent,
+    /// Any pod of the cluster that one of the route's `callers` describes.
+    Cluster,
 }
 
 #[derive(Deserialize)]
@@ -74,6 +103,10 @@ struct Route {
     name: String,
     #[serde(default, rename = "for")]
     audience: Audience,
+    /// Only pods that one of these describes may use the route. Empty means whoever can
+    /// reach the route's listener.
+    #[serde(default)]
+    callers: Vec<pods::Caller>,
     /// Requests under this path go to `upstream`, with the prefix removed.
     prefix: Option<String>,
     /// Requests the sandbox makes to this host through the proxy belong to this route.
@@ -92,6 +125,25 @@ struct Route {
     /// request is logged, as its arguments may be anything.
     #[serde(default)]
     log_jsonrpc_calls: bool,
+    /// Sign every request as AWS services and S3-compatible stores want it, in place of
+    /// whatever signature the caller made with its own keys.
+    aws: Option<sign::Aws>,
+    /// Show the upstream this certificate, for one that knows its callers by theirs.
+    client_cert: Option<ClientCert>,
+    /// Trust this authority's certificate for the upstream, and no other.
+    upstream_ca_file: Option<String>,
+    /// For a route whose host is `*`: connections to hosts that no other route names are
+    /// passed on untouched and unread, to public addresses only. Nothing is added to
+    /// them, and the log has the host alone.
+    #[serde(default)]
+    tunnel: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClientCert {
+    cert_file: String,
+    key_file: String,
 }
 
 /// More of a request than this is not read to learn what it calls.
@@ -119,6 +171,45 @@ fn jsonrpc_calls(body: &[u8]) -> String {
         // The client answering something the upstream asked of it.
         Ok(_) => "answer".into(),
         Err(_) => "not JSON".into(),
+    }
+}
+
+/// More of a body than this is not read to swap the placeholders in it.
+const MAX_SWAPPED_BODY: usize = 1024 * 1024;
+
+/// A header's value with each placeholder in it swapped for its secret, or `None` when it
+/// holds none. Basic authentication is opened, swapped and closed again.
+fn swapped(value: &HeaderValue, placeholders: &[(&str, &str)]) -> Option<HeaderValue> {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    let text = value.to_str().ok()?;
+    let swap = |text: &str| {
+        let mut out = text.to_string();
+        for (placeholder, secret) in placeholders {
+            out = out.replace(placeholder, secret);
+        }
+        (out != text).then_some(out)
+    };
+    let basic = text
+        .strip_prefix("Basic ")
+        .and_then(|encoded| STANDARD.decode(encoded.trim()).ok())
+        .and_then(|pair| String::from_utf8(pair).ok());
+    let real = match basic {
+        Some(pair) => format!("Basic {}", STANDARD.encode(swap(&pair)?)),
+        None => swap(text)?,
+    };
+    HeaderValue::from_str(&real).ok()
+}
+
+/// A secret as it must be written inside a body of this kind to mean itself.
+fn written_for(content_type: &str, secret: &str) -> String {
+    if content_type.contains("json") {
+        let quoted = serde_json::Value::from(secret).to_string();
+        quoted[1..quoted.len() - 1].to_string()
+    } else if content_type.contains("x-www-form-urlencoded") {
+        sign::escaped(secret)
+    } else {
+        secret.to_string()
     }
 }
 
@@ -304,7 +395,16 @@ impl Push {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Inject {
-    header: String,
+    /// Where the secret goes. One of three: sent as this header;
+    header: Option<String>,
+    /// or added to the query under this name;
+    query: Option<String>,
+    /// or written wherever the caller wrote this placeholder: in a header, in the
+    /// user or password of HTTP Basic authentication, or in the query.
+    placeholder: Option<String>,
+    /// A placeholder is also looked for in the body, if that is text of at most 1 MiB.
+    #[serde(default)]
+    in_body: bool,
     /// Put before the secret, such as "Bearer ".
     #[serde(default)]
     value_prefix: String,
@@ -316,6 +416,74 @@ struct Inject {
     basic_user: Option<String>,
     /// The secret is a token the router gets as this GitHub App, in place of `file`.
     github_app: Option<GithubApp>,
+    /// The secret is a token the router gets from an OAuth token endpoint.
+    oauth: Option<Oauth>,
+}
+
+/// An OAuth client the router acts as. With a refresh token it asks on behalf of the
+/// user who granted that; without, for itself (client credentials). The token is kept
+/// until shortly before it ends. Where the endpoint hands out a new refresh token each
+/// time, the newest is kept in memory only: after a restart the one in the file must
+/// still be good.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Oauth {
+    token_url: String,
+    client_id: String,
+    client_secret_file: Option<String>,
+    refresh_token_file: Option<String>,
+    scope: Option<String>,
+}
+
+impl Oauth {
+    /// A token and how long it lasts, with the refresh token to use next time if the
+    /// endpoint gave a new one.
+    async fn token(
+        &self,
+        client: &reqwest::Client,
+        refresh_token: Option<&str>,
+    ) -> Result<(String, Duration, Option<String>), String> {
+        let secret = match &self.client_secret_file {
+            Some(file) => Some(std::fs::read_to_string(file).map_err(|error| error.to_string())?),
+            None => None,
+        };
+        let mut form = vec![("client_id", self.client_id.as_str())];
+        match refresh_token {
+            Some(token) => form.extend([("grant_type", "refresh_token"), ("refresh_token", token)]),
+            None => form.push(("grant_type", "client_credentials")),
+        }
+        if let Some(secret) = &secret {
+            form.push(("client_secret", secret.trim()));
+        }
+        if let Some(scope) = &self.scope {
+            form.push(("scope", scope));
+        }
+        let response = client
+            .post(&self.token_url)
+            .form(&form)
+            .send()
+            .await
+            .map_err(|error| error.without_url().to_string())?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(format!("the token endpoint answered {status}"));
+        }
+        let granted: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|error| error.without_url().to_string())?;
+        let token = granted["access_token"]
+            .as_str()
+            .ok_or("no access token in the answer")?;
+        let lasts = Duration::from_secs(granted["expires_in"].as_u64().unwrap_or(3600));
+        // Asked for again a little early, and never kept for less than a minute.
+        let kept = lasts.saturating_sub(lasts / 10).max(MINUTE);
+        Ok((
+            token.to_string(),
+            kept,
+            granted["refresh_token"].as_str().map(str::to_string),
+        ))
+    }
 }
 
 /// A GitHub App the router acts as. The token it gets is limited to one repository and
@@ -453,9 +621,16 @@ struct Router {
     config: Config,
     client: reqwest::Client,
     authority: Authority,
+    pods: Option<pods::Pods>,
     usage: Mutex<Usage>,
-    /// Tokens got as a GitHub App, by app and repository, with when each was got.
-    app_tokens: tokio::sync::Mutex<HashMap<String, (String, Instant)>>,
+    /// Tokens the router got for itself, as a GitHub App or an OAuth client, with when
+    /// each stops being used.
+    tokens: tokio::sync::Mutex<HashMap<String, (String, Instant)>>,
+    /// The newest refresh token of each OAuth client, with the one from its file that it
+    /// came from: a changed file wins.
+    refresh_tokens: Mutex<HashMap<String, (String, String)>>,
+    /// Clients for routes that need their own certificate or authority, by route.
+    clients: HashMap<String, reqwest::Client>,
 }
 
 enum Refusal {
@@ -521,6 +696,11 @@ fn under(path: &str, prefix: &str) -> bool {
 }
 
 impl Route {
+    fn open_to(&self, caller: Option<&pods::Pod>) -> bool {
+        self.callers.is_empty()
+            || caller.is_some_and(|pod| self.callers.iter().any(|caller| caller.matches(pod)))
+    }
+
     fn rule(&self, method: &str, path: &str) -> Option<&Rule> {
         self.allow.iter().find(|rule| {
             (rule.methods.is_empty() || rule.methods.iter().any(|m| m.eq_ignore_ascii_case(method)))
@@ -564,30 +744,72 @@ impl Inject {
 
 impl Router {
     async fn secret(&self, inject: &Inject) -> Option<String> {
-        let Some(app) = &inject.github_app else {
-            return inject.secret();
+        let (key, what) = match (&inject.github_app, &inject.oauth) {
+            (Some(app), _) => (format!("app {} {}", app.id, app.repository), "github_app"),
+            (None, Some(oauth)) => (
+                format!("oauth {} {}", oauth.token_url, oauth.client_id),
+                "oauth",
+            ),
+            (None, None) => return inject.secret(),
         };
-        let key = format!("{} {}", app.id, app.repository);
         // Held while a token is fetched, so requests arriving together fetch one.
-        let mut tokens = self.app_tokens.lock().await;
-        if let Some((token, since)) = tokens.get(&key) {
-            if since.elapsed() < TOKEN_KEPT {
+        let mut tokens = self.tokens.lock().await;
+        if let Some((token, until)) = tokens.get(&key) {
+            if Instant::now() < *until {
                 return Some(token.clone());
             }
         }
-        match app.token(&self.client).await {
-            Ok(token) => {
-                tokens.insert(key, (token.clone(), Instant::now()));
+        let got = match (&inject.github_app, &inject.oauth) {
+            (Some(app), _) => app
+                .token(&self.client)
+                .await
+                .map(|token| (token, TOKEN_KEPT)),
+            (None, Some(oauth)) => self.oauth_token(&key, oauth).await,
+            (None, None) => return None,
+        };
+        match got {
+            Ok((token, kept)) => {
+                tokens.insert(key, (token.clone(), Instant::now() + kept));
                 Some(token)
             }
             Err(error) => {
-                eprintln!(
-                    "{}",
-                    serde_json::json!({"github_app": app.id, "repository": app.repository, "error": error})
-                );
+                eprintln!("{}", serde_json::json!({what: key, "error": error}));
                 None
             }
         }
+    }
+
+    async fn oauth_token(&self, key: &str, oauth: &Oauth) -> Result<(String, Duration), String> {
+        let refresh = match &oauth.refresh_token_file {
+            Some(file) => {
+                let filed = std::fs::read_to_string(file)
+                    .map_err(|error| error.to_string())?
+                    .trim()
+                    .to_string();
+                let newest = self
+                    .refresh_tokens
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(key)
+                    .filter(|(from, _)| *from == filed)
+                    .map(|(_, newest)| newest.clone());
+                Some((filed.clone(), newest.unwrap_or(filed)))
+            }
+            None => None,
+        };
+        let (token, kept, renewed) = oauth
+            .token(
+                &self.client,
+                refresh.as_ref().map(|(_, token)| token.as_str()),
+            )
+            .await?;
+        if let (Some((filed, _)), Some(renewed)) = (refresh, renewed) {
+            self.refresh_tokens
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(key.to_string(), (filed, renewed));
+        }
+        Ok((token, kept))
     }
 
     /// A request that names its route by path prefix.
@@ -595,6 +817,7 @@ impl Router {
         &self,
         audience: Audience,
         client: IpAddr,
+        caller: Option<&pods::Pod>,
         request: Request,
     ) -> Result<(String, Response), Refusal> {
         let path = request.uri().path().to_string();
@@ -605,7 +828,7 @@ impl Router {
             .config
             .routes
             .iter()
-            .filter(|route| route.audience == audience)
+            .filter(|route| route.audience == audience && route.open_to(caller))
             .filter_map(|route| Some((route, route.prefix.as_deref()?)))
             .find(|(_, prefix)| under(&path, prefix))
             .ok_or(Refusal::NoRoute)?;
@@ -620,6 +843,7 @@ impl Router {
         &self,
         audience: Audience,
         client: IpAddr,
+        caller: Option<&pods::Pod>,
         host: &str,
         request: Request,
     ) -> Result<(String, Response), Refusal> {
@@ -630,7 +854,10 @@ impl Router {
         // Several routes may share a host, one per repository say: the one whose rules
         // allow the request takes it.
         let method = request.method().as_str();
-        let routes = || self.routes_for_host(audience, host);
+        let routes = || {
+            self.routes_for_host(audience, host)
+                .filter(|route| route.open_to(caller))
+        };
         let route = routes()
             .find(|route| route.rule(method, &path).is_some())
             .or_else(|| routes().next())
@@ -708,36 +935,142 @@ impl Router {
             .take(route, client, Instant::now())
             .map_err(|limit| Refusal::Limited(route.name.clone(), limit))?;
 
+        let no_secret = || Refusal::Secret(route.name.clone());
+        let mut secrets = Vec::new();
+        for inject in &route.inject {
+            let secret = self.secret(inject).await.ok_or_else(no_secret)?;
+            let secret = secret.trim().to_string();
+            if secret.is_empty() {
+                return Err(no_secret());
+            }
+            secrets.push((inject, secret));
+        }
+        let placeholders: Vec<(&str, &str)> = secrets
+            .iter()
+            .filter_map(|(inject, secret)| Some((inject.placeholder.as_deref()?, secret.as_str())))
+            .collect();
+
         // A request for the route's prefix itself goes to the upstream as it is written,
         // without a slash added that the upstream may not know.
         let at_the_prefix = rest == "/" && !request.uri.path().ends_with('/');
         let rest_upstream = if at_the_prefix { "" } else { rest.as_str() };
-        let mut url = format!("{}{rest_upstream}", route.upstream().trim_end_matches('/'));
-        if let Some(query) = request.uri.query() {
+        let base = route.upstream();
+        let base = base.trim_end_matches('/');
+        let mut query = request.uri.query().unwrap_or_default().to_string();
+        for (placeholder, secret) in &placeholders {
+            query = query.replace(placeholder, &sign::escaped(secret));
+        }
+        for (inject, secret) in &secrets {
+            if let Some(name) = &inject.query {
+                if !query.is_empty() {
+                    query.push('&');
+                }
+                query.push_str(&format!("{name}={}", sign::escaped(secret)));
+            }
+        }
+        let mut url = format!("{base}{rest_upstream}");
+        if !query.is_empty() {
             url.push('?');
-            url.push_str(query);
+            url.push_str(&query);
         }
 
         let injected: HashSet<HeaderName> = route
             .inject
             .iter()
-            .filter_map(|inject| HeaderName::try_from(inject.header.as_str()).ok())
+            .filter_map(|inject| HeaderName::try_from(inject.header.as_deref()?).ok())
             .collect();
         let mut headers = reqwest::header::HeaderMap::new();
         for (name, value) in &request.headers {
-            if !DROPPED.contains(&name.as_str()) && !injected.contains(name) {
-                headers.append(name.clone(), value.clone());
+            if injected.contains(name) || (route.aws.is_some() && name == "x-amz-date") {
+                continue;
+            }
+            // A credential the caller wrote is only passed on if it is made of a
+            // placeholder, and then with the real secret in its place.
+            match swapped(value, &placeholders) {
+                Some(mut real) => {
+                    real.set_sensitive(true);
+                    headers.append(name.clone(), real);
+                }
+                None if !DROPPED.contains(&name.as_str()) => {
+                    headers.append(name.clone(), value.clone());
+                }
+                None => {}
             }
         }
-        for inject in &route.inject {
-            let name = HeaderName::try_from(inject.header.as_str())
-                .map_err(|_| Refusal::Secret(route.name.clone()))?;
-            let value = self
-                .secret(inject)
-                .await
-                .and_then(|secret| inject.value(&secret))
-                .ok_or_else(|| Refusal::Secret(route.name.clone()))?;
-            headers.insert(name, value);
+        for (inject, secret) in &secrets {
+            let Some(header) = &inject.header else {
+                continue;
+            };
+            let name = HeaderName::try_from(header.as_str()).map_err(|_| no_secret())?;
+            headers.insert(name, inject.value(secret).ok_or_else(no_secret)?);
+        }
+        if let Some(aws) = &route.aws {
+            let host = base
+                .split_once("://")
+                .map_or(base, |(_, rest)| rest)
+                .split('/')
+                .next()
+                .unwrap_or_default();
+            let path = url
+                .split_once("://")
+                .and_then(|(_, rest)| rest.find('/').map(|at| &rest[at..]))
+                .unwrap_or("/");
+            let path = path.split('?').next().unwrap_or("/");
+            let amz_headers = headers
+                .iter()
+                .filter(|(name, _)| name.as_str().starts_with("x-amz-"))
+                .filter_map(|(name, value)| {
+                    Some((name.to_string(), value.to_str().ok()?.to_string()))
+                })
+                .collect();
+            let signed = aws
+                .sign(sign::Signed {
+                    method: request.method.as_str(),
+                    host,
+                    path,
+                    query: &query,
+                    amz_headers,
+                })
+                .map_err(|why| {
+                    eprintln!("{}", serde_json::json!({"route": route.name, "sign": why}));
+                    no_secret()
+                })?;
+            for (name, value) in signed {
+                let mut value = HeaderValue::from_str(&value).map_err(|_| no_secret())?;
+                value.set_sensitive(name == "authorization");
+                headers.insert(name, value);
+            }
+        }
+
+        // A body is read whole to have its placeholders swapped only where that is asked
+        // for and it is small; otherwise it is passed on as it arrives.
+        let in_body: Vec<(&str, &str)> = secrets
+            .iter()
+            .filter(|(inject, _)| inject.in_body)
+            .filter_map(|(inject, secret)| Some((inject.placeholder.as_deref()?, secret.as_str())))
+            .collect();
+        if !in_body.is_empty() && !request.headers.contains_key("content-encoding") {
+            let mut whole = true;
+            while read.len() <= MAX_SWAPPED_BODY {
+                match body.next().await {
+                    Some(Ok(more)) => read.extend_from_slice(&more),
+                    Some(Err(_)) => return Err(Refusal::Upstream("request ended early".into())),
+                    None => break,
+                }
+            }
+            whole &= read.len() <= MAX_SWAPPED_BODY;
+            if let (true, Ok(text)) = (whole, std::str::from_utf8(&read)) {
+                let kind = request
+                    .headers
+                    .get("content-type")
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or_default();
+                let mut text = text.to_string();
+                for (placeholder, secret) in &in_body {
+                    text = text.replace(placeholder, &written_for(kind, secret));
+                }
+                read = text.into_bytes();
+            }
         }
 
         let read = futures_util::stream::once(async move {
@@ -745,7 +1078,9 @@ impl Router {
         });
         let body = reqwest::Body::wrap_stream(read.chain(body));
         let upstream = self
-            .client
+            .clients
+            .get(&route.name)
+            .unwrap_or(&self.client)
             .request(request.method, url)
             .headers(headers)
             .body(body)
@@ -770,6 +1105,35 @@ impl Router {
         Ok((route.name.clone(), response))
     }
 
+    /// The pod a request comes from, asked for only where some route cares.
+    async fn caller(&self, audience: Audience, address: IpAddr) -> Option<Arc<pods::Pod>> {
+        let cares = self
+            .config
+            .routes
+            .iter()
+            .any(|route| route.audience == audience && !route.callers.is_empty());
+        match &self.pods {
+            Some(pods) if cares => pods.at(address).await,
+            _ => None,
+        }
+    }
+
+    /// The tunnel route open to whoever calls from this address, if there is one.
+    async fn tunnel_for(&self, audience: Audience, address: IpAddr) -> Option<&Route> {
+        let caller = self.caller(audience, address).await;
+        self.config.routes.iter().find(|route| {
+            route.tunnel && route.audience == audience && route.open_to(caller.as_deref())
+        })
+    }
+
+    /// Counts one use of a route against its limits.
+    fn count(&self, route: &Route, client: IpAddr) -> Result<(), &'static str> {
+        self.usage
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take(route, client, Instant::now())
+    }
+
     /// Answers one request and writes its line in the audit log: who asked for what, and
     /// what happened. Never headers or bodies, but for what a route's `log_jsonrpc_calls`
     /// takes from a body.
@@ -782,9 +1146,11 @@ impl Router {
     ) -> Response {
         let method = request.method().to_string();
         let path = request.uri().path().to_string();
+        let caller = self.caller(audience, peer.ip()).await;
+        let pod = caller.as_deref();
         let result = match host {
-            Some(host) => self.by_host(audience, peer.ip(), host, request).await,
-            None => self.by_path(audience, peer.ip(), request).await,
+            Some(host) => self.by_host(audience, peer.ip(), pod, host, request).await,
+            None => self.by_path(audience, peer.ip(), pod, request).await,
         };
         let (route, status, refused) = match &result {
             Ok((route, response)) => (Some(route.clone()), response.status(), None),
@@ -799,6 +1165,7 @@ impl Router {
             status,
             refused,
             called,
+            caller: pod.map(|pod| format!("{}/{}", pod.namespace, pod.name)),
         };
         audit(peer, host, &method, &path, route, outcome);
         match result {
@@ -813,6 +1180,7 @@ struct Outcome {
     status: StatusCode,
     refused: Option<String>,
     called: Option<String>,
+    caller: Option<String>,
 }
 
 fn audit(
@@ -828,6 +1196,7 @@ fn audit(
         serde_json::json!({
             "ts": SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
             "client": peer.ip().to_string(),
+            "caller": outcome.caller,
             "host": host,
             "method": method,
             "path": path,
@@ -876,7 +1245,7 @@ impl Config {
                     }
                 }
                 (None, Some(host)) => {
-                    if host.is_empty() || host.contains(['/', ':', '*']) {
+                    if host != "*" && (host.is_empty() || host.contains(['/', ':', '*'])) {
                         return Err(format!(
                             "route '{}': host must be one exact host name",
                             route.name
@@ -890,15 +1259,69 @@ impl Config {
                     ))
                 }
             }
+            if !route.callers.is_empty() && self.cluster.is_none() {
+                return Err(format!(
+                    "route '{}': callers need a [cluster] section",
+                    route.name
+                ));
+            }
+            if route.audience == Audience::Cluster && route.callers.is_empty() {
+                return Err(format!(
+                    "route '{}': a route for the cluster must name its callers",
+                    route.name
+                ));
+            }
+            if route.tunnel != (route.host.as_deref() == Some("*")) {
+                return Err(format!(
+                    "route '{}': a tunnel is a route with host \"*\", and the other way round",
+                    route.name
+                ));
+            }
+            if route.tunnel
+                && (route.callers.is_empty() || !route.allow.is_empty() || !route.inject.is_empty())
+            {
+                return Err(format!(
+                    "route '{}': a tunnel names its callers and has no rules or credentials",
+                    route.name
+                ));
+            }
             for inject in &route.inject {
                 let sources = [
                     inject.file.is_some(),
                     inject.env.is_some(),
                     inject.github_app.is_some(),
+                    inject.oauth.is_some(),
                 ];
                 if sources.iter().filter(|given| **given).count() != 1 {
                     return Err(format!(
-                        "route '{}': inject needs one of file, env or github_app",
+                        "route '{}': inject needs one of file, env, github_app or oauth",
+                        route.name
+                    ));
+                }
+                let places = [
+                    inject.header.is_some(),
+                    inject.query.is_some(),
+                    inject.placeholder.is_some(),
+                ];
+                if places.iter().filter(|given| **given).count() != 1 {
+                    return Err(format!(
+                        "route '{}': inject needs one of header, query or placeholder",
+                        route.name
+                    ));
+                }
+                if inject
+                    .placeholder
+                    .as_ref()
+                    .is_some_and(|text| text.len() < 8)
+                {
+                    return Err(format!(
+                        "route '{}': a placeholder needs at least 8 characters",
+                        route.name
+                    ));
+                }
+                if inject.in_body && inject.placeholder.is_none() {
+                    return Err(format!(
+                        "route '{}': in_body goes with a placeholder",
                         route.name
                     ));
                 }
@@ -910,11 +1333,13 @@ impl Config {
                         ));
                     }
                 }
-                if HeaderName::try_from(inject.header.as_str()).is_err() {
-                    return Err(format!(
-                        "route '{}': '{}' is not a header name",
-                        route.name, inject.header
-                    ));
+                if let Some(header) = &inject.header {
+                    if HeaderName::try_from(header.as_str()).is_err() {
+                        return Err(format!(
+                            "route '{}': '{header}' is not a header name",
+                            route.name
+                        ));
+                    }
                 }
             }
         }
@@ -932,8 +1357,45 @@ impl Route {
     }
 }
 
-fn router(config: Config) -> Result<Arc<Router>, Box<dyn std::error::Error>> {
+fn router(mut config: Config) -> Result<Arc<Router>, Box<dyn std::error::Error>> {
+    if let Some(folder) = &config.routes_dir {
+        let mut files: Vec<_> = std::fs::read_dir(folder)
+            .map_err(|error| format!("routes_dir {folder}: {error}"))?
+            .filter_map(|entry| Some(entry.ok()?.path()))
+            .filter(|path| path.extension().is_some_and(|kind| kind == "toml"))
+            .collect();
+        files.sort();
+        for file in files {
+            let more: MoreRoutes = toml::from_str(&std::fs::read_to_string(&file)?)
+                .map_err(|error| format!("{}: {error}", file.display()))?;
+            config.routes.extend(more.routes);
+        }
+    }
     config.check()?;
+    let mut clients = HashMap::new();
+    for route in &config.routes {
+        if route.client_cert.is_none() && route.upstream_ca_file.is_none() {
+            continue;
+        }
+        let mut client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+        if let Some(file) = &route.upstream_ca_file {
+            let ca = std::fs::read(file).map_err(|error| format!("{file}: {error}"))?;
+            client = client
+                .tls_built_in_root_certs(false)
+                .add_root_certificate(reqwest::Certificate::from_pem(&ca)?);
+        }
+        if let Some(cert) = &route.client_cert {
+            let mut pem = std::fs::read(&cert.cert_file)
+                .map_err(|error| format!("{}: {error}", cert.cert_file))?;
+            pem.push(b'\n');
+            pem.extend(
+                std::fs::read(&cert.key_file)
+                    .map_err(|error| format!("{}: {error}", cert.key_file))?,
+            );
+            client = client.identity(reqwest::Identity::from_pem(&pem)?);
+        }
+        clients.insert(route.name.clone(), client.build()?);
+    }
     // Redirects are not followed: a credential must never travel to a host the route
     // does not name.
     let client = reqwest::Client::builder()
@@ -947,12 +1409,26 @@ fn router(config: Config) -> Result<Arc<Router>, Box<dyn std::error::Error>> {
         }
         None => Authority::new(None)?,
     };
+    let pods = match config.cluster.take() {
+        Some(cluster) => {
+            let pods = pods::Pods::new(cluster.api)?;
+            config.cluster = Some(Cluster {
+                api: pods::Api::default(),
+                ..cluster
+            });
+            Some(pods)
+        }
+        None => None,
+    };
     Ok(Arc::new(Router {
         config,
         client,
         authority,
+        pods,
         usage: Mutex::default(),
-        app_tokens: tokio::sync::Mutex::default(),
+        tokens: tokio::sync::Mutex::default(),
+        refresh_tokens: Mutex::default(),
+        clients,
     }))
 }
 
@@ -981,21 +1457,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::spawn(proxy::serve(listener, router.clone(), Audience::Sandbox));
     }
     let parent = router.config.parent.as_ref();
-    if let Some(proxy_listen) = parent.and_then(|parent| parent.proxy_listen) {
-        let listener = tokio::net::TcpListener::bind(proxy_listen).await?;
-        eprintln!("goose-sandbox-router proxying for the parent on {proxy_listen}");
-        tokio::spawn(proxy::serve(listener, router.clone(), Audience::Parent));
-    }
-    if let Some(listen) = parent.and_then(|parent| parent.listen) {
-        let listener = tokio::net::TcpListener::bind(listen).await?;
-        eprintln!("goose-sandbox-router listening for the parent on {listen}");
-        let app = app(router.clone(), Audience::Parent);
-        tokio::spawn(async move {
-            let service = app.into_make_service_with_connect_info::<SocketAddr>();
-            if let Err(error) = axum::serve(listener, service).await {
-                eprintln!("goose-sandbox-router: parent listener: {error}");
-            }
-        });
+    let cluster = router.config.cluster.as_ref();
+    let others = [
+        (
+            Audience::Parent,
+            "the parent",
+            parent.and_then(|parent| parent.listen),
+            parent.and_then(|parent| parent.proxy_listen),
+        ),
+        (
+            Audience::Cluster,
+            "the cluster",
+            cluster.and_then(|cluster| cluster.listen),
+            cluster.and_then(|cluster| cluster.proxy_listen),
+        ),
+    ];
+    for (audience, whom, listen, proxy_listen) in others {
+        if let Some(proxy_listen) = proxy_listen {
+            let listener = tokio::net::TcpListener::bind(proxy_listen).await?;
+            eprintln!("goose-sandbox-router proxying for {whom} on {proxy_listen}");
+            tokio::spawn(proxy::serve(listener, router.clone(), audience));
+        }
+        if let Some(listen) = listen {
+            let listener = tokio::net::TcpListener::bind(listen).await?;
+            eprintln!("goose-sandbox-router listening for {whom} on {listen}");
+            let app = app(router.clone(), audience);
+            tokio::spawn(async move {
+                let service = app.into_make_service_with_connect_info::<SocketAddr>();
+                if let Err(error) = axum::serve(listener, service).await {
+                    eprintln!("goose-sandbox-router: listener for {whom}: {error}");
+                }
+            });
+        }
     }
     let app = app(router, Audience::Sandbox);
     let listener = tokio::net::TcpListener::bind(listen).await?;
@@ -1013,7 +1506,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+mod pods;
 mod proxy;
+mod sign;
 use proxy::Authority;
 
 #[cfg(test)]

@@ -7,6 +7,7 @@
 #   GOOSE_SANDBOX_KUBECONFIG    kubeconfig file (default: ~/.config/goose-sandbox/kubeconfig)
 #   GOOSE_SANDBOX_KUBE_CONTEXT  context in it (default: k3d-goose-sandbox)
 #   GOOSE_SANDBOX_CONFIG_DIR    holds router.toml (default: ~/.config/goose-sandbox)
+#                               and, if wanted, a folder routes.d of more route files
 #   GOOSE_SANDBOX_SECRETS_FROM_FILES  1: for a throwaway cluster, make the Secrets from
 #                               plain files in <config>/secrets. Otherwise they must be in
 #                               the cluster already (SECRETS.md) and are only checked.
@@ -16,6 +17,19 @@
 #   GOOSE_SANDBOX_TAG           image tag to deploy from the registry (default: latest)
 #   GOOSE_SANDBOX_NODE          run everything, sandboxes included, on this node only,
 #                               whatever its taints
+#   GOOSE_SANDBOX_ANY_NODE      1: sandboxes prefer GOOSE_SANDBOX_NODE but may run on any
+#                               node. A build cache must then be on storage that every
+#                               node can mount (GOOSE_SANDBOX_BUILD_CACHE_CLASS).
+#   GOOSE_SANDBOX_ROUTER_NODE   run the router on this node instead
+#   GOOSE_SANDBOX_GATEWAY_ROUTE the router route (its prefix, without the slash) to the
+#                               model sandboxes use by default. Without it every
+#                               sandbox uses the subscription route, `anthropic`.
+#   GOOSE_SANDBOX_MODELS        the model of each tier a task may ask for, such as
+#                               `small=NAME,standard=NAME,large=NAME`
+#   GOOSE_SANDBOX_SUBSCRIPTION_JOBS  names of the jobs whose sandboxes may use the
+#                               subscription, comma separated (default: none)
+#   GOOSE_SANDBOX_OPEN_JOBS     names of the jobs whose sandboxes may reach hosts the
+#                               router has no route for (default: none)
 #   GOOSE_SANDBOX_ONLY          `router` or `spawner`: update that one alone, from the
 #                               registry, and leave the parent running. For a change
 #                               to the router's configuration or image, or to the
@@ -33,6 +47,9 @@
 #                               every sandbox starts from: a job fills it every few
 #                               hours from the Go modules in the code folder. Needs
 #                               GOOSE_SANDBOX_CODE_HOST_PATH.
+#   GOOSE_SANDBOX_BUILD_CACHE_CLASS  the storage class of a new build cache, which must
+#                               allow mounting from many nodes at once (default: the
+#                               cluster's default class, on one node)
 #   GOOSE_SANDBOX_CODE_SIZE     make the code volume `goose-code` at this size, such as
 #                               20Gi, if it does not exist; something else fills it
 #   GOOSE_SANDBOX_CODE_HOST_PATH  or make it this folder on GOOSE_SANDBOX_NODE, which
@@ -106,9 +123,11 @@ manifest() {
   local images=() placement=()
   [ -z "$registry" ] ||
     images=(-e "s#(goose-(sandbox-router|sandbox-spawner|sandbox-claude|parent)):latest#$registry/\\1:$tag#")
+  local on=$node
+  case $1 in */router.yaml) on=${GOOSE_SANDBOX_ROUTER_NODE:-$node} ;; esac
   [ -z "$node" ] || placement=(
-    -e "s#^    spec:\$#&\n      nodeSelector: {kubernetes.io/hostname: $node}\n      tolerations: [{operator: Exists}]#"
-    -e "s#^( *)- \\{name: GOOSE_SPAWNER_IMAGE,.*#&\n\\1- {name: GOOSE_SPAWNER_NODE, value: \"$node\"}#"
+    -e "s#^    spec:\$#&\n      nodeSelector: {kubernetes.io/hostname: $on}\n      tolerations: [{operator: Exists}]#"
+    -e "s#^( *)- \\{name: GOOSE_SPAWNER_IMAGE,.*#&\n\\1- {name: GOOSE_SPAWNER_${GOOSE_SANDBOX_ANY_NODE:+PREFERRED_}NODE, value: \"$node\"}#"
   )
   local most=${GOOSE_SANDBOX_MAX:-10} workspace=() cached=()
   # With a build cache: its claim and the code's in the sandboxes' namespace, one more
@@ -130,14 +149,28 @@ manifest() {
     -e "s#^(    limits\\.ephemeral-storage: )120Gi#\\1$((most * 12))Gi#" \
     "${cached[@]}" \
     -e "s#(name: GOOSE_PUSH_FORKS, value: )\"\"#\\1\"${GOOSE_SANDBOX_PUSH_FORKS:-}\"#" \
+    -e "s#(name: GOOSE_SPAWNER_GATEWAY_ROUTE, value: )\"\"#\\1\"${GOOSE_SANDBOX_GATEWAY_ROUTE:-}\"#" \
+    -e "s#(name: GOOSE_SPAWNER_MODELS, value: )\"\"#\\1\"${GOOSE_SANDBOX_MODELS:-}\"#" \
+    -e "s#(name: GOOSE_SPAWNER_SUBSCRIPTION_JOBS, value: )\"\"#\\1\"${GOOSE_SANDBOX_SUBSCRIPTION_JOBS:-}\"#" \
+    -e "s#(name: GOOSE_SPAWNER_OPEN_JOBS, value: )\"\"#\\1\"${GOOSE_SANDBOX_OPEN_JOBS:-}\"#" \
     "${images[@]}" "${placement[@]}" "${workspace[@]}" "$1"
+}
+
+# The router's configuration: router.toml, and the files of routes.d beside it if there
+# are any, which router.toml takes in with `routes_dir = "/etc/goose-sandbox/routes.d"`.
+router_config() {
+  local more=()
+  [ ! -d "$config/routes.d" ] || more=(--from-file="$config/routes.d")
+  k -n goose-router create configmap goose-router-config --from-file=router.toml="$config/router.toml" \
+    --dry-run=client -o yaml | k apply -f - >/dev/null
+  k -n goose-router create configmap goose-router-routes "${more[@]}" \
+    --dry-run=client -o yaml | k apply -f - >/dev/null
 }
 
 if [ -n "$only" ]; then
   [ -n "$registry" ] || { echo "GOOSE_SANDBOX_ONLY needs GOOSE_SANDBOX_REGISTRY" >&2; exit 1; }
   if [ "$only" = router ]; then
-    k -n goose-router create configmap goose-router-config --from-file=router.toml="$config/router.toml" \
-      --dry-run=client -o yaml | k apply -f - >/dev/null
+    router_config
     # The file holds more than the router; only its Deployment is taken from it.
     manifest "$here/router.yaml" | awk -v RS='\n---\n' -v ORS='\n---\n' '/\nkind: Deployment\n/' | k apply -f - >/dev/null
   else
@@ -178,8 +211,7 @@ fi
 manifest "$here/router.yaml" | k apply -f - >/dev/null
 manifest "$here/spawner.yaml" | k apply -f - >/dev/null
 k -n goose-spawner rollout restart deployment/goose-spawner >/dev/null
-k -n goose-router create configmap goose-router-config --from-file=router.toml="$config/router.toml" \
-  --dry-run=client -o yaml | k apply -f - >/dev/null
+router_config
 client=${GOOSE_SANDBOX_CLIENT_NAMESPACE:-}
 if [ "${GOOSE_SANDBOX_SECRETS_FROM_FILES:-}" = 1 ]; then
   # For a throwaway cluster only: the Secrets are made from plain files in the config
@@ -207,7 +239,7 @@ else
       grep -qxF -- "$key" <<<"$keys" || missing+=("$namespace/$name: $key")
     done
   }
-  mapfile -t wanted < <(grep -v '^ *#' "$config/router.toml" | grep -o '"/secrets/[^"]*"' | tr -d '"' | sed 's#^/secrets/##' | sort -u)
+  mapfile -t wanted < <(cat "$config/router.toml" "$config"/routes.d/*.toml 2>/dev/null | grep -v '^ *#' | grep -o '"/secrets/[^"]*"' | tr -d '"' | sed 's#^/secrets/##' | sort -u)
   need goose-router goose-router-secrets "${wanted[@]}"
   need goose-parent goose-serve GOOSE_SERVER__SECRET_KEY
   [ -z "$client" ] || need "$client" goose-serve GOOSE_SERVER__SECRET_KEY
@@ -322,12 +354,15 @@ PVC
   if [ -n "${GOOSE_SANDBOX_BUILD_CACHE_SIZE:-}" ]; then
     [ -n "$code_path" ] || { echo "GOOSE_SANDBOX_BUILD_CACHE_SIZE needs GOOSE_SANDBOX_CODE_HOST_PATH" >&2; exit 1; }
     code_claim goose-sandbox goose-code-goose-sandbox
+    cache_mode=ReadWriteOnce
+    [ -z "${GOOSE_SANDBOX_BUILD_CACHE_CLASS:-}" ] || cache_mode=ReadWriteMany
     k -n goose-sandbox get pvc goose-build-cache >/dev/null 2>&1 || k apply -f - >/dev/null <<PVC
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata: {name: goose-build-cache, namespace: goose-sandbox}
 spec:
-  accessModes: [ReadWriteOnce]
+  ${GOOSE_SANDBOX_BUILD_CACHE_CLASS:+storageClassName: $GOOSE_SANDBOX_BUILD_CACHE_CLASS}
+  accessModes: [$cache_mode]
   resources: {requests: {storage: $GOOSE_SANDBOX_BUILD_CACHE_SIZE}}
 PVC
     # The job is a sandbox in all but two things: it reads the code and may write the

@@ -884,3 +884,496 @@ async fn a_request_read_for_the_log_arrives_upstream_whole() {
     assert_eq!(seen["body_bytes"], body.len());
     assert_eq!(seen["path"], "/mcp");
 }
+
+/// A cluster that says the pod at every address is `name` in the namespace `work`, with
+/// the given label.
+async fn fake_cluster(tier: &'static str) -> SocketAddr {
+    serve(
+        axum::Router::new().fallback(move |request: Request| async move {
+            assert_eq!(request.uri().path(), "/api/v1/pods");
+            let address = request
+                .uri()
+                .query()
+                .unwrap()
+                .rsplit("%3D")
+                .next()
+                .unwrap()
+                .to_string();
+            Response::new(Body::from(
+                serde_json::json!({"items": [{
+                    "metadata": {"namespace": "work", "name": "runner-1", "labels": {"tier": tier}},
+                    "spec": {"serviceAccountName": "runner"},
+                    "status": {"phase": "Running", "podIP": address},
+                }]})
+                .to_string(),
+            ))
+        }),
+    )
+    .await
+}
+
+async fn router_with_callers(cluster: SocketAddr, secret: &Path) -> String {
+    let upstream = serve(axum::Router::new().fallback(upstream)).await;
+    let config: Config = toml::from_str(&format!(
+        r#"
+        listen = "127.0.0.1:0"
+        [cluster]
+        api = {{ url = "http://{cluster}" }}
+        [[route]]
+        name = "paid"
+        prefix = "/paid"
+        upstream = "http://{upstream}"
+        callers = [{{ namespace = "work", labels = {{ tier = "paid" }} }}]
+        allow = [{{ path_prefix = "/" }}]
+        inject = [{{ header = "authorization", value_prefix = "Bearer ", file = "{}" }}]
+        [[route]]
+        name = "open"
+        prefix = "/open"
+        upstream = "http://{upstream}"
+        allow = [{{ path_prefix = "/" }}]
+        "#,
+        secret.display()
+    ))
+    .unwrap();
+    format!(
+        "http://{}",
+        serve(app(super::router(config).unwrap(), Audience::Sandbox)).await
+    )
+}
+
+#[tokio::test]
+async fn a_route_with_callers_is_only_for_the_pods_it_describes() {
+    let secret = secret_file("callers", "real-secret");
+    let paid = router_with_callers(fake_cluster("paid").await, &secret).await;
+    let seen: serde_json::Value = client()
+        .get(format!("{paid}/paid/thing"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(seen["headers"]["authorization"], "Bearer real-secret");
+
+    let free = router_with_callers(fake_cluster("free").await, &secret).await;
+    let refused = client()
+        .get(format!("{free}/paid/thing"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let open = client()
+        .get(format!("{free}/open/thing"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(open.status(), StatusCode::OK);
+}
+
+#[test]
+fn callers_need_a_cluster_to_ask_and_a_cluster_route_needs_callers() {
+    let config = |text: &str| toml::from_str::<Config>(text).unwrap().check();
+    let no_cluster = config(
+        r#"
+        listen = "127.0.0.1:0"
+        [[route]]
+        name = "a"
+        prefix = "/a"
+        upstream = "http://127.0.0.1:1"
+        callers = [{ namespace = "work" }]
+        "#,
+    );
+    assert!(no_cluster.unwrap_err().contains("[cluster]"));
+    let no_callers = config(
+        r#"
+        listen = "127.0.0.1:0"
+        [cluster]
+        [[route]]
+        name = "a"
+        for = "cluster"
+        prefix = "/a"
+        upstream = "http://127.0.0.1:1"
+        "#,
+    );
+    assert!(no_callers.unwrap_err().contains("callers"));
+}
+
+/// A router whose one route, `/svc`, is written out by the caller; `{upstream}` in it
+/// stands for a local upstream that reports what reached it.
+async fn router_with_route(route: &str) -> String {
+    let upstream = serve(axum::Router::new().fallback(upstream)).await;
+    let config: Config = toml::from_str(&format!(
+        "listen = \"127.0.0.1:0\"\n[[route]]\nname = \"svc\"\nprefix = \"/svc\"\n\
+         upstream = \"http://{upstream}\"\nallow = [{{ path_prefix = \"/\" }}]\n{route}"
+    ))
+    .unwrap();
+    format!(
+        "http://{}",
+        serve(app(super::router(config).unwrap(), Audience::Sandbox)).await
+    )
+}
+
+#[tokio::test]
+async fn a_placeholder_is_swapped_wherever_the_caller_wrote_it() {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    let secret = secret_file("placeholder", "s3cr3t/+value\n");
+    let router = router_with_route(&format!(
+        r#"inject = [{{ placeholder = "PLACEHOLDER_TOKEN", file = "{}" }}]"#,
+        secret.display()
+    ))
+    .await;
+    let seen: serde_json::Value = client()
+        .get(format!("{router}/svc/thing?key=PLACEHOLDER_TOKEN&other=1"))
+        .header("authorization", "Bearer PLACEHOLDER_TOKEN")
+        .header("private-token", "PLACEHOLDER_TOKEN")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(seen["headers"]["authorization"], "Bearer s3cr3t/+value");
+    assert_eq!(seen["headers"]["private-token"], "s3cr3t/+value");
+    assert_eq!(seen["query"], "key=s3cr3t%2F%2Bvalue&other=1");
+
+    let basic = STANDARD.encode("someone@example.test:PLACEHOLDER_TOKEN");
+    let seen: serde_json::Value = client()
+        .get(format!("{router}/svc/thing"))
+        .header("authorization", format!("Basic {basic}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        seen["headers"]["authorization"],
+        format!(
+            "Basic {}",
+            STANDARD.encode("someone@example.test:s3cr3t/+value")
+        )
+    );
+
+    // A credential that is not the placeholder is the caller's own, and is dropped.
+    let seen: serde_json::Value = client()
+        .get(format!("{router}/svc/thing"))
+        .header("authorization", "Bearer something-else")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(seen["headers"].get("authorization").is_none());
+}
+
+/// An upstream that hands back the body it was sent.
+async fn echo(request: Request) -> Response {
+    let body = axum::body::to_bytes(request.into_body(), 4 << 20)
+        .await
+        .unwrap();
+    Response::new(Body::from(body))
+}
+
+#[tokio::test]
+async fn a_placeholder_in_a_body_is_swapped_only_where_that_is_asked_for() {
+    let secret = secret_file("in-body", "quote\"and&amp");
+    let upstream = serve(axum::Router::new().fallback(echo)).await;
+    let route = |in_body: bool| {
+        let config: Config = toml::from_str(&format!(
+            r#"
+            listen = "127.0.0.1:0"
+            [[route]]
+            name = "svc"
+            prefix = "/svc"
+            upstream = "http://{upstream}"
+            allow = [{{ path_prefix = "/" }}]
+            inject = [{{ placeholder = "PLACEHOLDER_TOKEN", file = "{}", in_body = {in_body} }}]
+            "#,
+            secret.display()
+        ))
+        .unwrap();
+        async move {
+            format!(
+                "http://{}",
+                serve(app(super::router(config).unwrap(), Audience::Sandbox)).await
+            )
+        }
+    };
+    let send = |router: String, kind: &'static str, body: &'static str| async move {
+        client()
+            .post(format!("{router}/svc/x"))
+            .header("content-type", kind)
+            .body(body)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+    };
+    let swapping = route(true).await;
+    assert_eq!(
+        send(
+            swapping.clone(),
+            "application/json",
+            r#"{"token":"PLACEHOLDER_TOKEN"}"#
+        )
+        .await,
+        r#"{"token":"quote\"and&amp"}"#
+    );
+    assert_eq!(
+        send(
+            swapping,
+            "application/x-www-form-urlencoded",
+            "token=PLACEHOLDER_TOKEN&a=1"
+        )
+        .await,
+        "token=quote%22and%26amp&a=1"
+    );
+    let not_swapping = route(false).await;
+    assert_eq!(
+        send(
+            not_swapping,
+            "application/json",
+            r#"{"token":"PLACEHOLDER_TOKEN"}"#
+        )
+        .await,
+        r#"{"token":"PLACEHOLDER_TOKEN"}"#
+    );
+}
+
+#[tokio::test]
+async fn a_secret_can_go_in_the_query() {
+    let secret = secret_file("query", "k e y");
+    let router = router_with_route(&format!(
+        r#"inject = [{{ query = "api_key", file = "{}" }}]"#,
+        secret.display()
+    ))
+    .await;
+    let seen: serde_json::Value = client()
+        .get(format!("{router}/svc/thing?a=1"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(seen["query"], "a=1&api_key=k%20e%20y");
+}
+
+/// A token endpoint that counts how often it is asked, wants the newest refresh token,
+/// and hands out a new one each time.
+async fn fake_oauth(State(asked): State<Arc<Mutex<Vec<String>>>>, request: Request) -> Response {
+    let body = axum::body::to_bytes(request.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let form = String::from_utf8(body.to_vec()).unwrap();
+    let mut asked = asked.lock().unwrap();
+    asked.push(form);
+    let count = asked.len();
+    Response::builder()
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "access_token": format!("access-{count}"),
+                "expires_in": 3600,
+                "refresh_token": format!("refresh-{count}"),
+            })
+            .to_string(),
+        ))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn gets_a_token_as_an_oauth_client_and_keeps_it() {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let endpoint = serve(
+        axum::Router::new()
+            .fallback(fake_oauth)
+            .with_state(asked.clone()),
+    )
+    .await;
+    let client_secret = secret_file("oauth-client", "client-secret");
+    let refresh = secret_file("oauth-refresh", "refresh-0");
+    let router = router_with_route(&format!(
+        r#"inject = [{{ header = "authorization", value_prefix = "Bearer ", oauth = {{ token_url = "http://{endpoint}/token", client_id = "me", client_secret_file = "{}", refresh_token_file = "{}", scope = "read" }} }}]"#,
+        client_secret.display(),
+        refresh.display()
+    ))
+    .await;
+    let authorization = || async {
+        let seen: serde_json::Value = client()
+            .get(format!("{router}/svc/thing"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        seen["headers"]["authorization"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(authorization().await, "Bearer access-1");
+    assert_eq!(authorization().await, "Bearer access-1");
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked.len(), 1);
+    for part in [
+        "grant_type=refresh_token",
+        "refresh_token=refresh-0",
+        "client_id=me",
+        "client_secret=client-secret",
+        "scope=read",
+    ] {
+        assert!(asked[0].contains(part), "{part} in {}", asked[0]);
+    }
+}
+
+#[tokio::test]
+async fn the_newest_refresh_token_is_used_until_the_file_changes() {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let endpoint = serve(
+        axum::Router::new()
+            .fallback(fake_oauth)
+            .with_state(asked.clone()),
+    )
+    .await;
+    let refresh = secret_file("oauth-rotating", "refresh-0");
+    let config: Config = toml::from_str("listen = \"127.0.0.1:0\"").unwrap();
+    let router = super::router(config).unwrap();
+    let oauth: Oauth = toml::from_str(&format!(
+        "token_url = \"http://{endpoint}/token\"\nclient_id = \"me\"\nrefresh_token_file = \"{}\"",
+        refresh.display()
+    ))
+    .unwrap();
+    router.oauth_token("key", &oauth).await.unwrap();
+    router.oauth_token("key", &oauth).await.unwrap();
+    std::fs::write(&refresh, "refresh-new").unwrap();
+    router.oauth_token("key", &oauth).await.unwrap();
+    let asked = asked.lock().unwrap();
+    assert!(asked[0].contains("refresh_token=refresh-0"));
+    assert!(asked[1].contains("refresh_token=refresh-1"));
+    assert!(asked[2].contains("refresh_token=refresh-new"));
+}
+
+#[tokio::test]
+async fn routes_are_also_read_from_a_folder_of_files() {
+    let folder = std::env::temp_dir().join(format!("goose-router-routes-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("one.toml"),
+        "[[route]]\nname = \"one\"\nprefix = \"/one\"\nupstream = \"http://127.0.0.1:1\"\n",
+    )
+    .unwrap();
+    std::fs::write(folder.join("ignored.txt"), "not routes").unwrap();
+    let config: Config = toml::from_str(&format!(
+        "listen = \"127.0.0.1:0\"\nroutes_dir = \"{}\"",
+        folder.display()
+    ))
+    .unwrap();
+    let router = super::router(config).unwrap();
+    let names: Vec<&str> = router
+        .config
+        .routes
+        .iter()
+        .map(|route| route.name.as_str())
+        .collect();
+    assert_eq!(names, ["one"]);
+}
+
+#[tokio::test]
+async fn a_request_is_signed_again_with_the_real_keys() {
+    let access = secret_file("aws-access", "REALACCESS");
+    let secret = secret_file("aws-secret", "realsecret");
+    let router = router_with_route(&format!(
+        r#"aws = {{ access_key_file = "{}", secret_key_file = "{}", region = "us-east-1", service = "s3" }}"#,
+        access.display(),
+        secret.display()
+    ))
+    .await;
+    let seen: serde_json::Value = client()
+        .get(format!("{router}/svc/bucket/key?list-type=2"))
+        .header("authorization", "AWS4-HMAC-SHA256 Credential=DUMMY/20200101/x/s3/aws4_request, SignedHeaders=host, Signature=00")
+        .header("x-amz-date", "20200101T000000Z")
+        .header("x-amz-meta-note", "kept")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let authorization = seen["headers"]["authorization"].as_str().unwrap();
+    assert!(authorization.starts_with("AWS4-HMAC-SHA256 Credential=REALACCESS/"));
+    assert!(authorization
+        .contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-meta-note,"));
+    assert_ne!(seen["headers"]["x-amz-date"], "20200101T000000Z");
+    assert_eq!(seen["headers"]["x-amz-content-sha256"], "UNSIGNED-PAYLOAD");
+}
+
+#[test]
+fn a_tunnel_and_an_inject_must_each_be_written_whole() {
+    let check = |route: &str| {
+        toml::from_str::<Config>(&format!(
+            "listen = \"127.0.0.1:0\"\n[cluster]\n[[route]]\nname = \"r\"\n{route}"
+        ))
+        .unwrap()
+        .check()
+    };
+    let caller = r#"callers = [{ namespace = "work" }]"#;
+    assert!(check(&format!("host = \"*\"\ntunnel = true\n{caller}")).is_ok());
+    assert!(check("host = \"*\"\ntunnel = true").is_err());
+    assert!(check(&format!("host = \"*\"\n{caller}")).is_err());
+    assert!(check(&format!("host = \"example.test\"\ntunnel = true\n{caller}")).is_err());
+    let inject = |inject: &str| {
+        check(&format!(
+            "host = \"example.test\"\ninject = [{{ {inject} }}]"
+        ))
+    };
+    assert!(inject(r#"placeholder = "PLACEHOLDER_X", env = "X""#).is_ok());
+    assert!(inject(r#"placeholder = "short", env = "X""#).is_err());
+    assert!(inject(r#"header = "a", query = "b", env = "X""#).is_err());
+    assert!(inject(r#"env = "X""#).is_err());
+    assert!(inject(r#"header = "a", env = "X", in_body = true"#).is_err());
+}
+
+#[tokio::test]
+async fn a_tunnel_leads_out_only_and_only_for_its_callers() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let proxy_for = |tier: &'static str| async move {
+        let cluster = fake_cluster(tier).await;
+        let config: Config = toml::from_str(&format!(
+            r#"
+            listen = "127.0.0.1:0"
+            [cluster]
+            api = {{ url = "http://{cluster}" }}
+            [[route]]
+            name = "out"
+            host = "*"
+            tunnel = true
+            callers = [{{ namespace = "work", labels = {{ tier = "open" }} }}]
+            "#
+        ))
+        .unwrap();
+        let router = super::router(config).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(super::proxy::serve(listener, router, Audience::Sandbox));
+        address
+    };
+    let answer = |proxy: SocketAddr| async move {
+        let mut stream = tokio::net::TcpStream::connect(proxy).await.unwrap();
+        stream
+            .write_all(b"CONNECT localhost:443 HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut head = [0u8; 12];
+        stream.read_exact(&mut head).await.unwrap();
+        String::from_utf8_lossy(&head).into_owned()
+    };
+    // The caller is let through, but this machine is not out on the internet.
+    assert_eq!(answer(proxy_for("open").await).await, "HTTP/1.1 502");
+    assert_eq!(answer(proxy_for("closed").await).await, "HTTP/1.1 403");
+}
