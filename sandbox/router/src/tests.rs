@@ -226,6 +226,34 @@ async fn swaps_the_sandbox_credentials_for_the_real_one() {
 }
 
 #[tokio::test]
+async fn a_body_keeps_its_length_and_no_body_stays_none() {
+    let secret = secret_file("length", "real-secret");
+    let router = router(&secret).await;
+    let with_body: serde_json::Value = client()
+        .post(format!("{router}/llm/v1/messages"))
+        .body("x=1")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(with_body["headers"]["content-length"], "3");
+    assert_eq!(with_body["body_bytes"], 3);
+    assert!(with_body["headers"].get("transfer-encoding").is_none());
+    let without: serde_json::Value = client()
+        .post(format!("{router}/llm/v1/messages"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(without["headers"].get("transfer-encoding").is_none());
+    assert_eq!(without["body_bytes"], 0);
+}
+
+#[tokio::test]
 async fn refuses_what_no_rule_allows() {
     let secret = secret_file("refuse", "real-secret");
     let router = router(&secret).await;
