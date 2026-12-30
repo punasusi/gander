@@ -59,6 +59,19 @@ struct Settings {
     subscription_jobs: Vec<String>,
     /// Jobs whose sandboxes may reach hosts the router has no route for.
     open_jobs: Vec<String>,
+    /// Where runners on named machines dial in, and where their work is approved.
+    /// Without both, nothing runs on a host.
+    hosts_listen: Option<SocketAddr>,
+    approvals_listen: Option<SocketAddr>,
+    /// The machines work may run on, as `host=token-file` pairs.
+    hosts: Vec<String>,
+    /// Jobs that may ask to run on a host, by name; `*` is every job.
+    host_jobs: Vec<String>,
+    /// How long work for a host waits to be approved.
+    approval_wait_seconds: u64,
+    /// Tool servers a sandbox may be given, each a route of the router, with the jobs
+    /// that may have it: `route=job|job` pairs, `*` for every job.
+    tools: Vec<(String, Vec<String>)>,
     /// The model each tier stands for, as `tier=model` pairs. A tier that is not listed
     /// cannot be asked for; with none listed the agent picks its own model.
     models: Vec<(String, String)>,
@@ -95,6 +108,12 @@ struct Wanted {
     /// Reach hosts the router has no route for.
     #[serde(default)]
     open: bool,
+    /// Tool servers to have, by the name of their route.
+    #[serde(default)]
+    tools: Vec<String>,
+    /// Run on this machine and not in a sandbox.
+    #[serde(default)]
+    host: String,
 }
 
 /// A sandbox as this service will make it.
@@ -106,6 +125,9 @@ struct Granted {
     small_model: Option<String>,
     subscription: bool,
     open: bool,
+    tools: Vec<String>,
+    /// Not a sandbox at all: the named machine.
+    host: Option<String>,
 }
 
 impl Settings {
@@ -133,6 +155,25 @@ impl Settings {
         if wanted.open && !may(&self.open_jobs) {
             return Err("this job may not run with open network access".into());
         }
+        let host = match wanted.host.as_str() {
+            "" => None,
+            host => {
+                let known = self
+                    .hosts
+                    .iter()
+                    .any(|pair| pair.split_once('=').is_some_and(|(name, _)| name == host));
+                if !known || !may(&self.host_jobs) {
+                    return Err(format!("this job may not run on the host '{host}'"));
+                }
+                Some(host.to_string())
+            }
+        };
+        for tool in &wanted.tools {
+            let jobs = self.tools.iter().find(|(route, _)| route == tool);
+            if !jobs.is_some_and(|(_, jobs)| may(jobs)) {
+                return Err(format!("this job may not have the tools of '{tool}'"));
+            }
+        }
         let model_of = |tier: &str| {
             self.models
                 .iter()
@@ -155,10 +196,19 @@ impl Settings {
             small_model: model_of("small"),
             subscription,
             open: wanted.open,
+            tools: wanted.tools.clone(),
+            host,
         })
     }
 
     fn from_env() -> Result<Self, String> {
+        let address = |name: &str| match setting(name, "").as_str() {
+            "" => Ok(None),
+            text => text
+                .parse()
+                .map(Some)
+                .map_err(|_| format!("{name} must be an address")),
+        };
         let number = |name: &str, default: &str| {
             setting(name, default)
                 .parse::<u64>()
@@ -183,6 +233,22 @@ impl Settings {
             gateway_route: setting("GOOSE_SPAWNER_GATEWAY_ROUTE", ""),
             subscription_jobs: listed("GOOSE_SPAWNER_SUBSCRIPTION_JOBS"),
             open_jobs: listed("GOOSE_SPAWNER_OPEN_JOBS"),
+            hosts_listen: address("GOOSE_SPAWNER_HOSTS_LISTEN")?,
+            approvals_listen: address("GOOSE_SPAWNER_APPROVALS_LISTEN")?,
+            hosts: listed("GOOSE_SPAWNER_HOSTS"),
+            host_jobs: listed("GOOSE_SPAWNER_HOST_JOBS"),
+            approval_wait_seconds: number("GOOSE_SPAWNER_APPROVAL_WAIT", "600")?,
+            tools: listed("GOOSE_SPAWNER_TOOLS")
+                .iter()
+                .map(|pair| {
+                    pair.split_once('=')
+                        .map(|(route, jobs)| {
+                            let jobs = jobs.split('|').map(str::to_string).collect();
+                            (route.to_string(), jobs)
+                        })
+                        .ok_or("GOOSE_SPAWNER_TOOLS must be route=job|job pairs".to_string())
+                })
+                .collect::<Result<_, _>>()?,
             models: listed("GOOSE_SPAWNER_MODELS")
                 .iter()
                 .map(|pair| {
@@ -380,6 +446,9 @@ fn pod(settings: &Settings, id: &str, router: IpAddr, granted: &Granted) -> serd
         env("ANTHROPIC_SMALL_FAST_MODEL", small);
         env("ANTHROPIC_DEFAULT_HAIKU_MODEL", small);
     }
+    if !granted.tools.is_empty() {
+        env("GOOSE_SANDBOX_TOOL_ROUTES", &granted.tools.join(" "));
+    }
     // The router tells sandboxes apart by these.
     let labels = &mut pod["metadata"]["labels"];
     labels["goose/billing"] = if granted.subscription {
@@ -394,6 +463,9 @@ fn pod(settings: &Settings, id: &str, router: IpAddr, granted: &Granted) -> serd
     }
     if let Some((tier, _)) = &granted.model {
         labels["goose/model"] = tier.as_str().into();
+    }
+    for tool in &granted.tools {
+        labels[format!("goose/tools-{tool}")] = "granted".into();
     }
     if !settings.node.is_empty() {
         pod["spec"]["nodeSelector"] = json!({"kubernetes.io/hostname": settings.node});
@@ -629,7 +701,25 @@ async fn read_request(reader: &mut BufReader<OwnedReadHalf>) -> Result<Request, 
     parse(std::str::from_utf8(&line).map_err(|_| "not a request".to_string())?)
 }
 
-async fn connection(stream: TcpStream, peer: SocketAddr, settings: Arc<Settings>) {
+/// Carries one connection's bytes to and from a runner's until either side ends.
+async fn relay(
+    mut host: TcpStream,
+    reader: &mut BufReader<OwnedReadHalf>,
+    writer: &mut OwnedWriteHalf,
+) {
+    let (mut from_host, mut to_host) = host.split();
+    tokio::select! {
+        _ = tokio::io::copy(reader, &mut to_host) => {}
+        _ = tokio::io::copy(&mut from_host, writer) => {}
+    }
+}
+
+async fn connection(
+    stream: TcpStream,
+    peer: SocketAddr,
+    settings: Arc<Settings>,
+    hosts: Arc<hosts::Hosts>,
+) {
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
     let request = read_request(&mut reader).await;
@@ -650,6 +740,16 @@ async fn connection(stream: TcpStream, peer: SocketAddr, settings: Arc<Settings>
             wanted,
         }) => {
             let created = match settings.grant(&wanted) {
+                Ok(Granted {
+                    host: Some(host),
+                    job,
+                    ..
+                }) => {
+                    let wait = Duration::from_secs(settings.approval_wait_seconds);
+                    hosts
+                        .create(&host, &job, workspace_bytes, wait, &mut reader)
+                        .await
+                }
                 Ok(granted) => create(&settings, workspace_bytes, &granted, &mut reader).await,
                 Err(refused) => Err(refused),
             };
@@ -660,10 +760,33 @@ async fn connection(stream: TcpStream, peer: SocketAddr, settings: Arc<Settings>
             }
             created.map(|_| ())
         }
-        Ok(Request::Attach { id }) => attach(&settings, &id, &mut reader, &mut writer).await,
-        Ok(Request::Get { id }) => get(&settings, &id, &mut writer).await,
+        Ok(Request::Attach { id }) => match hosts.host_of(&id) {
+            Some(host) => match hosts.attach(&host, &id).await {
+                Ok(agent) => {
+                    reply(&mut writer, json!({"ok": true})).await;
+                    relay(agent, &mut reader, &mut writer).await;
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            },
+            None => attach(&settings, &id, &mut reader, &mut writer).await,
+        },
+        Ok(Request::Get { id }) => match hosts.host_of(&id) {
+            Some(host) => match hosts.get(&host, &id).await {
+                Ok(mut archive) => {
+                    reply(&mut writer, json!({"ok": true})).await;
+                    let _ = tokio::io::copy(&mut archive, &mut writer).await;
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            },
+            None => get(&settings, &id, &mut writer).await,
+        },
         Ok(Request::Delete { id }) => {
-            let deleted = delete(&settings, &id).await;
+            let deleted = match hosts.host_of(&id) {
+                Some(host) => hosts.delete(&host, &id).await,
+                None => delete(&settings, &id).await,
+            };
             if deleted.is_ok() {
                 reply(&mut writer, json!({"ok": true})).await;
             }
@@ -687,9 +810,22 @@ async fn connection(stream: TcpStream, peer: SocketAddr, settings: Arc<Settings>
     );
 }
 
+mod hosts;
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let settings = Arc::new(Settings::from_env()?);
+    let hosts = Arc::new(hosts::Hosts::new(&settings.hosts)?);
+    if let (Some(listen), Some(approvals)) = (settings.hosts_listen, settings.approvals_listen) {
+        let listener = TcpListener::bind(listen).await?;
+        eprintln!("goose-sandbox-spawner listening for host runners on {listen}");
+        let serving = hosts.clone();
+        tokio::spawn(async move { serving.serve(listener).await });
+        let listener = TcpListener::bind(approvals).await?;
+        eprintln!("goose-sandbox-spawner listening for approvals on {approvals}");
+        let serving = hosts.clone();
+        tokio::spawn(async move { serving.serve_approvals(listener).await });
+    }
     let listener = TcpListener::bind(settings.listen).await?;
     eprintln!("goose-sandbox-spawner listening on {}", settings.listen);
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -697,7 +833,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::select! {
             accepted = listener.accept() => {
                 if let Ok((stream, peer)) = accepted {
-                    tokio::spawn(connection(stream, peer, settings.clone()));
+                    tokio::spawn(connection(stream, peer, settings.clone(), hosts.clone()));
                 }
             }
             _ = term.recv() => return Ok(()),
@@ -732,6 +868,8 @@ mod tests {
                     model: "small".into(),
                     subscription: true,
                     open: false,
+                    tools: vec![],
+                    host: String::new(),
                 },
             })
         );
@@ -943,5 +1081,22 @@ mod tests {
         let granted = settings.grant(&open("research")).unwrap();
         let pod = pod(&settings, ID, "10.0.0.7".parse().unwrap(), &granted);
         assert_eq!(pod["metadata"]["labels"]["goose/network"], "open");
+    }
+
+    #[test]
+    fn a_sandbox_gets_only_the_tools_its_job_may_have() {
+        let mut settings = gateway_settings();
+        settings.tools = vec![("notes".into(), vec!["briefs".into()])];
+        let wanted = |job: &str, tool: &str| Wanted {
+            job: job.into(),
+            tools: vec![tool.into()],
+            ..Wanted::default()
+        };
+        assert!(settings.grant(&wanted("other", "notes")).is_err());
+        assert!(settings.grant(&wanted("briefs", "mail")).is_err());
+        let granted = settings.grant(&wanted("briefs", "notes")).unwrap();
+        let pod = pod(&settings, ID, "10.0.0.7".parse().unwrap(), &granted);
+        assert_eq!(env_of(&pod, "GOOSE_SANDBOX_TOOL_ROUTES").unwrap(), "notes");
+        assert_eq!(pod["metadata"]["labels"]["goose/tools-notes"], "granted");
     }
 }

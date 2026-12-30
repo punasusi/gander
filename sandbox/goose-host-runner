@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Runs on a machine that work may be sent to in place of a sandbox.
+
+On a host the agent is not shut in: it has what this machine and this user have. So
+this is for the rare job that needs the machine itself, and the spawner only sends work
+here that is listed for it and that someone has approved.
+
+The runner dials out to the spawner, proves it holds this host's token without sending
+it, and waits. Each connection carries one operation: receive a workspace, run the agent
+on it, hand the workspace back, or remove it. Nothing listens on this machine.
+
+usage: goose-host-runner --spawner HOST:PORT --host NAME --token-file FILE
+                         [--agent "claude-agent-acp"] [--dir DIR]
+
+The connection is not encrypted. Use it inside the cluster's node or over a private
+network such as a VPN, not across an open one.
+"""
+import argparse, hashlib, hmac, io, json, os, re, shlex, shutil, socket, subprocess, sys, tarfile, threading, time
+
+ID = re.compile(r"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
+
+
+def read_line(sock):
+    line = b""
+    while not line.endswith(b"\n"):
+        byte = sock.recv(1)
+        if not byte or len(line) > 4096:
+            raise ConnectionError("the spawner hung up")
+        line += byte
+    return json.loads(line)
+
+
+def send_line(sock, value):
+    sock.sendall((json.dumps(value) + "\n").encode())
+
+
+def read_exactly(sock, count):
+    data = io.BytesIO()
+    while data.tell() < count:
+        chunk = sock.recv(min(1 << 20, count - data.tell()))
+        if not chunk:
+            raise ConnectionError("the workspace ended early")
+        data.write(chunk)
+    data.seek(0)
+    return data
+
+
+def fill(sock, work, operation):
+    archive = read_exactly(sock, int(operation["bytes"]))
+    workspace = os.path.join(work, "workspace")
+    os.makedirs(workspace, mode=0o700)
+    if operation["bytes"]:
+        with tarfile.open(fileobj=archive) as tar:
+            # Refuses members that would land outside the workspace.
+            tar.extractall(workspace, filter="data")
+    send_line(sock, {"ok": True})
+
+
+def attach(sock, work, agent):
+    process = subprocess.Popen(
+        shlex.split(agent), cwd=os.path.join(work, "workspace"),
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    )
+    send_line(sock, {"ok": True})
+
+    def to_agent():
+        try:
+            while chunk := sock.recv(65536):
+                process.stdin.write(chunk)
+                process.stdin.flush()
+        except OSError:
+            pass
+        # The other side is gone: the agent has nobody left to work for.
+        try:
+            process.stdin.close()
+        except OSError:
+            pass
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.terminate()
+
+    threading.Thread(target=to_agent, daemon=True).start()
+    try:
+        while chunk := process.stdout.read1(65536):
+            sock.sendall(chunk)
+    except OSError:
+        process.terminate()
+    process.wait()
+
+
+def get(sock, work):
+    send_line(sock, {"ok": True})
+    with sock.makefile("wb") as out, tarfile.open(fileobj=out, mode="w|") as tar:
+        tar.add(os.path.join(work, "workspace"), arcname=".")
+
+
+def serve_one(arguments, token):
+    host, _, port = arguments.spawner.rpartition(":")
+    with socket.create_connection((host, int(port)), timeout=30) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        nonce = read_line(sock)["nonce"]
+        proof = hmac.new(token, nonce.encode(), hashlib.sha256).hexdigest()
+        send_line(sock, {"host": arguments.host, "proof": proof})
+        # From here the wait is for work, which may be a long time coming.
+        sock.settimeout(None)
+        operation = read_line(sock)
+        name, identity = operation.get("op"), operation.get("id", "")
+        if not ID.match(identity):
+            raise ValueError("not an id")
+        work = os.path.join(arguments.dir, identity)
+        print(time.strftime("%H:%M:%S"), name, identity, operation.get("job", ""), flush=True)
+        if name == "fill":
+            fill(sock, work, operation)
+        elif name == "attach":
+            attach(sock, work, arguments.agent)
+        elif name == "get":
+            get(sock, work)
+        elif name == "delete":
+            shutil.rmtree(work, ignore_errors=True)
+            send_line(sock, {"ok": True})
+        else:
+            send_line(sock, {"ok": False})
+
+
+def keep_serving(arguments, token):
+    while True:
+        try:
+            serve_one(arguments, token)
+        except Exception as error:  # the next connection starts clean
+            if not isinstance(error, ConnectionError):
+                print(time.strftime("%H:%M:%S"), "failed:", error, file=sys.stderr, flush=True)
+            time.sleep(3)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--spawner", required=True)
+    parser.add_argument("--host", required=True)
+    parser.add_argument("--token-file", required=True)
+    parser.add_argument("--agent", default="claude-agent-acp")
+    parser.add_argument("--dir", default=os.path.expanduser("~/.cache/goose-host-runner"))
+    arguments = parser.parse_args()
+    with open(arguments.token_file, "rb") as file:
+        token = file.read().strip()
+    os.makedirs(arguments.dir, mode=0o700, exist_ok=True)
+    # A few connections wait at once: an agent at work holds one, and its workspace is
+    # asked for on another.
+    for _ in range(4):
+        threading.Thread(target=keep_serving, args=(arguments, token), daemon=True).start()
+    threading.Event().wait()
+
+
+if __name__ == "__main__":
+    main()

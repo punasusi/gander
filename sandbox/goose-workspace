@@ -13,6 +13,8 @@
 #   GOOSE_SANDBOX_MODEL    the model tier: small, standard or large
 #   GOOSE_SANDBOX_BILLING  `subscription` to use it and not the gateway
 #   GOOSE_SANDBOX_NETWORK  `open` to reach hosts the router has no route for
+#   GOOSE_SANDBOX_TOOLS    tool servers to have, by the names of their routes
+#   GOOSE_SANDBOX_HOST     run on this named machine and not in a sandbox
 set -euo pipefail
 
 source_dir=${GOOSE_CODE_DIR:-/code}/${1:?usage: goose-workspace <repository> [ref]}
@@ -51,7 +53,7 @@ fi
 if [ -n "$ref" ]; then
   git checkout --quiet -b "work-$(basename "$work")" "$ref"
 fi
-for setting in job model billing network; do
+for setting in job model billing network tools host; do
   name=GOOSE_SANDBOX_${setting^^}
   [ -z "${!name:-}" ] || git config "goose.sandbox.$setting" "${!name}"
 done

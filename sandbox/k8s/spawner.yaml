@@ -67,6 +67,12 @@ spec:
             - {name: GOOSE_SPAWNER_MODELS, value: ""}
             - {name: GOOSE_SPAWNER_SUBSCRIPTION_JOBS, value: ""}
             - {name: GOOSE_SPAWNER_OPEN_JOBS, value: ""}
+            - {name: GOOSE_SPAWNER_TOOLS, value: ""}
+            # Work on named machines outside the cluster: off unless hosts are named.
+            - {name: GOOSE_SPAWNER_HOSTS, value: ""}
+            - {name: GOOSE_SPAWNER_HOST_JOBS, value: ""}
+            - {name: GOOSE_SPAWNER_HOSTS_LISTEN, value: "0.0.0.0:8091"}
+            - {name: GOOSE_SPAWNER_APPROVALS_LISTEN, value: "0.0.0.0:8092"}
             - {name: HOME, value: /tmp}
           securityContext:
             allowPrivilegeEscalation: false
@@ -77,8 +83,11 @@ spec:
             limits: {cpu: "1", memory: 512Mi}
           volumeMounts:
             - {name: tmp, mountPath: /tmp}
+            - {name: hosts, mountPath: /hosts, readOnly: true}
       volumes:
         - {name: tmp, emptyDir: {sizeLimit: 256Mi}}
+        # One key per host, named as the host, holding the token its runner proves it has.
+        - {name: hosts, secret: {secretName: goose-spawner-hosts, optional: true}}
 ---
 apiVersion: v1
 kind: Service
@@ -87,9 +96,12 @@ metadata:
   namespace: goose-spawner
 spec:
   selector: {app: goose-spawner}
-  ports: [{port: 8090, targetPort: 8090}]
+  ports:
+    - {name: requests, port: 8090, targetPort: 8090}
+    - {name: approvals, port: 8092, targetPort: 8092}
 ---
-# Only the parent goose may ask.
+# Only the parent goose may ask. Runners on hosts and whoever approves their work reach
+# listeners of their own, which up.sh opens when hosts are named.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
