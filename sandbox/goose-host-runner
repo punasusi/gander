@@ -45,14 +45,31 @@ def read_exactly(sock, count):
     return data
 
 
+def unpack(tar, workspace):
+    """Unpacks plain files and folders, and nothing that would land outside the workspace."""
+    if hasattr(tarfile, "data_filter"):
+        tar.extractall(workspace, filter="data")
+        return
+    # An older Python has no such check of its own.
+    root = os.path.realpath(workspace)
+    members = []
+    for member in tar.getmembers():
+        target = os.path.realpath(os.path.join(root, member.name))
+        inside = target == root or target.startswith(root + os.sep)
+        if not inside or not (member.isfile() or member.isdir()):
+            raise ValueError("the workspace holds something that cannot be unpacked safely")
+        member.mode &= 0o755
+        members.append(member)
+    tar.extractall(workspace, members=members)
+
+
 def fill(sock, work, operation):
     archive = read_exactly(sock, int(operation["bytes"]))
     workspace = os.path.join(work, "workspace")
     os.makedirs(workspace, mode=0o700)
     if operation["bytes"]:
         with tarfile.open(fileobj=archive) as tar:
-            # Refuses members that would land outside the workspace.
-            tar.extractall(workspace, filter="data")
+            unpack(tar, workspace)
     send_line(sock, {"ok": True})
 
 
