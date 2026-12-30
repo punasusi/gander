@@ -44,6 +44,8 @@ jobs:
           sandbox/goose-sandbox-entry sandbox/goose-sandbox-pack sandbox/goose-workspace sandbox/goose-push
           sandbox/*.sh sandbox/k8s/*.sh sandbox/test/*.sh
       - run: python3 -m py_compile sandbox/test/fake_parent.py
+      - name: Host runner
+        run: python3 sandbox/test/host_runner_test.py
       - name: Manifests parse
         run: |
           python3 - <<'EOF'
