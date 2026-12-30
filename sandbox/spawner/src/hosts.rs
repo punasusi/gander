@@ -22,9 +22,17 @@ const HANDSHAKE: Duration = Duration::from_secs(15);
 /// How long an operation waits for a runner's connection to be there.
 const RUNNER_WAIT: Duration = Duration::from_secs(20);
 
+/// Work asked for on a host: where, for which job, and the caller's name for it.
+pub struct Work<'a> {
+    pub host: &'a str,
+    pub job: &'a str,
+    pub request: &'a str,
+}
+
 struct Pending {
     host: String,
     job: String,
+    request: String,
     since: Instant,
     decide: oneshot::Sender<bool>,
 }
@@ -179,8 +187,7 @@ impl Hosts {
     /// Waits until someone approves this work, then puts its workspace on the host.
     pub async fn create<R: tokio::io::AsyncRead + Unpin>(
         &self,
-        host: &str,
-        job: &str,
+        Work { host, job, request }: Work<'_>,
         workspace_bytes: u64,
         approval_wait: Duration,
         reader: &mut R,
@@ -193,6 +200,7 @@ impl Hosts {
                 Pending {
                     host: host.to_string(),
                     job: job.to_string(),
+                    request: request.to_string(),
                     since: Instant::now(),
                     decide,
                 },
@@ -293,6 +301,7 @@ impl Hosts {
                             "id": id,
                             "host": work.host,
                             "job": work.job,
+                            "request": work.request,
                             "waiting_seconds": work.since.elapsed().as_secs(),
                         })
                     })
@@ -342,13 +351,23 @@ mod tests {
         let work = tokio::spawn(async move {
             let mut nothing = tokio::io::empty();
             waiting
-                .create("desk", "job", 0, Duration::from_secs(5), &mut nothing)
+                .create(
+                    Work {
+                        host: "desk",
+                        job: "job",
+                        request: "r-1",
+                    },
+                    0,
+                    Duration::from_secs(5),
+                    &mut nothing,
+                )
                 .await
         });
         let id = loop {
             let listed = hosts.approval(&json!({"op": "pending"}));
             if let Some(id) = listed["pending"][0]["id"].as_str() {
                 assert_eq!(listed["pending"][0]["host"], "desk");
+                assert_eq!(listed["pending"][0]["request"], "r-1");
                 break id.to_string();
             }
             tokio::task::yield_now().await;
@@ -366,7 +385,16 @@ mod tests {
         let hosts = Hosts::default();
         let mut nothing = tokio::io::empty();
         let refused = hosts
-            .create("desk", "job", 0, Duration::from_millis(20), &mut nothing)
+            .create(
+                Work {
+                    host: "desk",
+                    job: "job",
+                    request: "r-1",
+                },
+                0,
+                Duration::from_millis(20),
+                &mut nothing,
+            )
             .await;
         assert!(refused.unwrap_err().contains("in time"));
     }

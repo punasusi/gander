@@ -1233,6 +1233,77 @@ async fn gets_a_token_as_an_oauth_client_and_keeps_it() {
 }
 
 #[tokio::test]
+async fn a_replaced_refresh_token_is_written_to_the_secret_it_came_from() {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let endpoint = serve(
+        axum::Router::new()
+            .fallback(fake_oauth)
+            .with_state(asked.clone()),
+    )
+    .await;
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let seen = written.clone();
+    let cluster = serve(axum::Router::new().fallback(move |request: Request| {
+        let seen = seen.clone();
+        async move {
+            let line = format!(
+                "{} {} {}",
+                request.method(),
+                request.uri().path(),
+                request.headers()["authorization"].to_str().unwrap()
+            );
+            let body = axum::body::to_bytes(request.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            seen.lock()
+                .unwrap()
+                .push(format!("{line} {}", String::from_utf8_lossy(&body)));
+            Response::new(Body::from("{}"))
+        }
+    }))
+    .await;
+    let refresh = secret_file("oauth-kept", "refresh-0");
+    let account = secret_file("oauth-kept-account", "account-token");
+    let config: Config = toml::from_str(&format!(
+        "listen = \"127.0.0.1:0\"\n[cluster]\napi = {{ url = \"http://{cluster}\", token_file = \"{}\" }}",
+        account.display()
+    ))
+    .unwrap();
+    let router = super::router(config).unwrap();
+    let oauth: Oauth = toml::from_str(&format!(
+        "token_url = \"http://{endpoint}/token\"\nclient_id = \"me\"\nrefresh_token_file = \"{}\"\nkeep_in = {{ namespace = \"routing\", secret = \"held\", key = \"refresh\" }}",
+        refresh.display()
+    ))
+    .unwrap();
+    router.oauth_token("key", &oauth).await.unwrap();
+    let written = written.lock().unwrap();
+    assert_eq!(
+        written[0],
+        r#"PATCH /api/v1/namespaces/routing/secrets/held Bearer account-token {"stringData":{"refresh":"refresh-1"}}"#
+    );
+}
+
+#[tokio::test]
+async fn a_token_endpoint_that_refuses_in_its_answer_gives_no_token() {
+    let endpoint = serve(axum::Router::new().fallback(|| async {
+        Response::new(Body::from(
+            r#"{"ok":false,"error":"invalid_refresh_token"}"#,
+        ))
+    }))
+    .await;
+    let refresh = secret_file("oauth-refused", "refresh-0");
+    let config: Config = toml::from_str("listen = \"127.0.0.1:0\"").unwrap();
+    let router = super::router(config).unwrap();
+    let oauth: Oauth = toml::from_str(&format!(
+        "token_url = \"http://{endpoint}/token\"\nclient_id = \"me\"\nrefresh_token_file = \"{}\"",
+        refresh.display()
+    ))
+    .unwrap();
+    let refused = router.oauth_token("key", &oauth).await.unwrap_err();
+    assert!(refused.contains("invalid_refresh_token"));
+}
+
+#[tokio::test]
 async fn the_newest_refresh_token_is_used_until_the_file_changes() {
     let asked = Arc::new(Mutex::new(Vec::new()));
     let endpoint = serve(

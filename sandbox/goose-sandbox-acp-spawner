@@ -18,6 +18,8 @@
 #                            `git config goose.sandbox.job NAME` and so on.
 #   GOOSE_SANDBOX_INCLUDE    git-ignored paths to send into the sandbox all the same
 #                            (see goose-sandbox-pack); other ignored files stay behind
+#   GOOSE_SANDBOX_REQUEST    a name for this request, shown to whoever approves work on
+#                            a host
 #   GOOSE_SANDBOX_STATE_DIR  where patches are kept
 set -euo pipefail
 
@@ -130,6 +132,8 @@ create="{\"op\":\"create\",\"workspace_bytes\":$size,\"job\":\"$job\",\"model\":
 [ "$billing" != subscription ] || create+=',"subscription":true'
 host=$(wanted "${GOOSE_SANDBOX_HOST:-}" host)
 [ -z "$host" ] || create+=",\"host\":\"$host\""
+request=$(wanted "${GOOSE_SANDBOX_REQUEST:-}" request)
+[ -z "$request" ] || create+=",\"request\":\"$request\""
 tools=${GOOSE_SANDBOX_TOOLS:-$(git -C "$src" config --get goose.sandbox.tools 2>/dev/null || true)}
 [[ $tools =~ ^[A-Za-z0-9._,\ -]*$ ]] || { echo "goose-sandbox: goose.sandbox.tools is not a list of plain names" >&2; exit 1; }
 if [ -n "$tools" ]; then

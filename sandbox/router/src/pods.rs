@@ -108,6 +108,36 @@ impl Pods {
         })
     }
 
+    /// Writes one value of a Secret, leaving its other values as they are.
+    pub async fn keep(
+        &self,
+        namespace: &str,
+        secret: &str,
+        key: &str,
+        value: &str,
+    ) -> Result<(), String> {
+        let token = std::fs::read_to_string(&self.api.token_file)
+            .map_err(|error| format!("cluster token_file: {error}"))?;
+        let status = self
+            .client
+            .patch(format!(
+                "{}/api/v1/namespaces/{namespace}/secrets/{secret}",
+                self.api.url
+            ))
+            .bearer_auth(token.trim())
+            .header("content-type", "application/merge-patch+json")
+            .body(serde_json::json!({"stringData": {key: value}}).to_string())
+            .send()
+            .await
+            .map_err(|error| error.without_url().to_string())?
+            .status();
+        if status.is_success() {
+            Ok(())
+        } else {
+            Err(format!("the cluster answered {status}"))
+        }
+    }
+
     /// The pod at this address, or `None` when there is none, more than one, or the
     /// cluster could not be asked.
     pub async fn at(&self, address: IpAddr) -> Option<Arc<Pod>> {
