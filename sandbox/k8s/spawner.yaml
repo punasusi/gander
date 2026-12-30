@@ -67,6 +67,8 @@ spec:
             - {name: GOOSE_SPAWNER_MODELS, value: ""}
             - {name: GOOSE_SPAWNER_SUBSCRIPTION_JOBS, value: ""}
             - {name: GOOSE_SPAWNER_OPEN_JOBS, value: ""}
+            - {name: GOOSE_SPAWNER_CODE_JOBS, value: ""}
+            - {name: GOOSE_SPAWNER_CODE_CLAIM, value: ""}
             - {name: GOOSE_SPAWNER_TOOLS, value: ""}
             # Work on named machines outside the cluster: off unless hosts are named.
             - {name: GOOSE_SPAWNER_HOSTS, value: ""}

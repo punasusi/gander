@@ -30,6 +30,9 @@
 #                               subscription, comma separated (default: none)
 #   GOOSE_SANDBOX_OPEN_JOBS     names of the jobs whose sandboxes may reach hosts the
 #                               router has no route for (default: none)
+#   GOOSE_SANDBOX_CODE_JOBS     names of the jobs whose sandboxes may read the whole code
+#                               volume at /code (default: none). Needs the code volume
+#                               to be a folder on a node (GOOSE_SANDBOX_CODE_HOST_PATH).
 #   GOOSE_SANDBOX_TOOLS         tool servers a sandbox may be given, each a route of
 #                               the router, with the jobs that may have it:
 #                               `route=job|job,route=*`
@@ -166,6 +169,8 @@ manifest() {
     -e "s#(name: GOOSE_SPAWNER_MODELS, value: )\"\"#\\1\"${GOOSE_SANDBOX_MODELS:-}\"#" \
     -e "s#(name: GOOSE_SPAWNER_SUBSCRIPTION_JOBS, value: )\"\"#\\1\"${GOOSE_SANDBOX_SUBSCRIPTION_JOBS:-}\"#" \
     -e "s#(name: GOOSE_SPAWNER_OPEN_JOBS, value: )\"\"#\\1\"${GOOSE_SANDBOX_OPEN_JOBS:-}\"#" \
+    -e "s#(name: GOOSE_SPAWNER_CODE_JOBS, value: )\"\"#\\1\"${GOOSE_SANDBOX_CODE_JOBS:-}\"#" \
+    -e "s#(name: GOOSE_SPAWNER_CODE_CLAIM, value: )\"\"#\\1\"${GOOSE_SANDBOX_CODE_JOBS:+goose-code}\"#" \
     -e "s#(name: GOOSE_SPAWNER_TOOLS, value: )\"\"#\\1\"${GOOSE_SANDBOX_TOOLS:-}\"#" \
     -e "s#(name: GOOSE_SPAWNER_HOSTS, value: )\"\"#\\1\"$host_files\"#" \
     -e "s#(name: GOOSE_SPAWNER_HOST_JOBS, value: )\"\"#\\1\"${GOOSE_SANDBOX_HOST_JOBS:-}\"#" \
@@ -449,6 +454,10 @@ spec:
   accessModes: [ReadWriteOnce]
   resources: {requests: {storage: $GOOSE_SANDBOX_CODE_SIZE}}
 PVC
+  fi
+  if [ -n "${GOOSE_SANDBOX_CODE_JOBS:-}" ]; then
+    [ -n "$code_path" ] || { echo "GOOSE_SANDBOX_CODE_JOBS needs GOOSE_SANDBOX_CODE_HOST_PATH" >&2; exit 1; }
+    code_claim goose-sandbox goose-code-goose-sandbox
   fi
   if [ -n "${GOOSE_SANDBOX_BUILD_CACHE_SIZE:-}" ]; then
     [ -n "$code_path" ] || { echo "GOOSE_SANDBOX_BUILD_CACHE_SIZE needs GOOSE_SANDBOX_CODE_HOST_PATH" >&2; exit 1; }
