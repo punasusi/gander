@@ -10,7 +10,11 @@ it, and waits. Each connection carries one operation: receive a workspace, run t
 on it, hand the workspace back, or remove it. Nothing listens on this machine.
 
 usage: goose-host-runner --spawner HOST:PORT --host NAME --token-file FILE
+                         (--allow-file FILE | --allow-everything)
                          [--agent "claude-agent-acp"] [--dir DIR]
+
+With --allow-file the runner, not the caller, answers when the agent asks whether it may
+do something: yes to what the file allows, no to the rest. See the class Allowed.
 
 The connection is not encrypted. Use it inside the cluster's node or over a private
 network such as a VPN, not across an open one.
@@ -73,37 +77,166 @@ def fill(sock, work, operation):
     send_line(sock, {"ok": True})
 
 
-def here(line, workspace):
-    """A session request with its folder replaced by this work's own; all else as it came."""
-    try:
-        message = json.loads(line)
-        if message.get("method") in ("session/new", "session/load"):
-            message["params"]["cwd"] = workspace
-            return json.dumps(message).encode()
-    except (ValueError, AttributeError, KeyError, TypeError):
-        pass
-    return line
+UNSPLITTABLE = re.compile(r"[`<>\n\r]|\$\(|(?<!&)&(?!&)")
+PARTS = re.compile(r"&&|\|\||;|\|")
+FILE_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 
 
-def attach(sock, work, agent):
+class Allowed:
+    """What the agent may do here when it has to ask, from a file in the form of Claude
+    Code's own settings: {"permissions": {"allow": [rules], "deny": [rules]}}.
+
+    A rule is a tool's name (`Edit`), a tool with a folder (`Edit(~/.ssh/**)`,
+    `Edit({work}/**)`, where `{work}` is the work's own folder), or the start of a
+    command (`Bash(git:*)`, `Bash(pwd)`). What a deny rule matches is refused; of the
+    rest, what an allow rule matches is let through, and everything else is refused.
+
+    A command made of several (`cd x && git status`, `a | b`) passes when each part
+    does. One that redirects, runs in the background or substitutes another command's
+    output is refused, since its parts cannot be told here. Splitting does not look at
+    quotes, so a part may be refused that a shell would have read as text; never the
+    other way round. An `Edit` rule with a folder holds for every tool that writes files.
+
+    The deny rules are also given to Claude Code itself, which refuses what they name
+    even where it would not have asked: it does not ask before reading a file or running
+    a command it knows only reads.
+    """
+
+    def __init__(self, file):
+        with open(file) as rules:
+            listed = json.load(rules)
+        listed = listed.get("permissions", listed)
+        self.denied = list(listed.get("deny", []))
+        self.allow = [self.rule(rule) for rule in listed["allow"]]
+        self.deny = [self.rule(rule) for rule in self.denied]
+
+    @staticmethod
+    def rule(text):
+        name, _, rest = text.partition("(")
+        if not rest:
+            return name, None
+        limit = rest[:-1] if rest.endswith(")") else rest
+        for ending in (":*", "/**", "/*"):
+            if limit.endswith(ending):
+                limit = limit[: -len(ending)]
+        return name, limit
+
+    @staticmethod
+    def command_matches(rules, part, whole_words):
+        """A deny rule holds for anything that starts as it does; an allow rule only for
+        its own words, so that `git` does not let `gitk` through."""
+        for tool, limit in rules:
+            if tool != "Bash":
+                continue
+            if limit is None or part == limit or part.startswith(limit + " "):
+                return True
+            if not whole_words and part.startswith(limit):
+                return True
+        return False
+
+    @staticmethod
+    def path_matches(rules, name, path, workspace):
+        target = os.path.realpath(os.path.join(workspace, os.path.expanduser(path)))
+        for tool, limit in rules:
+            same = tool == name or (tool == "Edit" and name in FILE_TOOLS)
+            if not same:
+                continue
+            if limit is None:
+                return True
+            folder = os.path.realpath(os.path.expanduser(limit.replace("{work}", workspace)))
+            if target == folder or target.startswith(folder + os.sep):
+                return True
+        return False
+
+    def lets(self, call, workspace):
+        name, given = call.get("name"), call.get("rawInput") or {}
+        if name == "Bash":
+            command = str(given.get("command", "")).strip()
+            # The runner's own copy of the deny rules is not the agent's to touch.
+            if not command or UNSPLITTABLE.search(command) or ".claude" in command:
+                return False
+            parts = [part.strip() for part in PARTS.split(command)]
+            return all(
+                part
+                and not self.command_matches(self.deny, part, False)
+                and self.command_matches(self.allow, part, True)
+                for part in parts
+            )
+        path = given.get("file_path") or given.get("notebook_path") or given.get("path")
+        if path:
+            if os.sep + ".claude" + os.sep in os.path.realpath(os.path.join(workspace, path)) + os.sep:
+                return False
+            return not self.path_matches(self.deny, name, path, workspace) and self.path_matches(
+                self.allow, name, path, workspace
+            )
+        return any(tool == name and limit is None for tool, limit in self.allow) and not any(
+            tool == name and limit is None for tool, limit in self.deny
+        )
+
+
+def attach(sock, work, agent, allowed):
     workspace = os.path.join(work, "workspace")
+    if allowed:
+        settings = os.path.join(workspace, ".claude")
+        os.makedirs(settings, exist_ok=True)
+        with open(os.path.join(settings, "settings.local.json"), "w") as file:
+            json.dump({"permissions": {"deny": allowed.denied}}, file)
     process = subprocess.Popen(
         shlex.split(agent), cwd=workspace,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr,
     )
     send_line(sock, {"ok": True})
+    writing = threading.Lock()
+    # Requests of the caller that start a session, by id, with the session they name.
+    starting = {}
+    # Session answers kept back until the agent has agreed to ask before it acts.
+    held = {}
+
+    def tell_agent(message):
+        with writing:
+            process.stdin.write(json.dumps(message).encode() + b"\n")
+            process.stdin.flush()
+
+    def tell_caller(message):
+        sock.sendall(json.dumps(message).encode() + b"\n")
+
+    def from_caller(line):
+        try:
+            message = json.loads(line)
+            method = message.get("method")
+        except (ValueError, AttributeError):
+            return line
+        if method in ("session/new", "session/load"):
+            # The caller names the folder a sandbox would work in. Here the work is in
+            # a folder of its own.
+            message["params"]["cwd"] = workspace
+            if allowed and "id" in message:
+                starting[message["id"]] = message["params"].get("sessionId")
+            return json.dumps(message).encode()
+        changes_mode = method == "session/set_mode" or (
+            method == "session/set_config_option"
+            and (message.get("params") or {}).get("configId") == "mode"
+        )
+        if allowed and changes_mode:
+            # The mode decides whether the agent asks at all, so it is not the caller's.
+            if "id" in message:
+                refusal = {"code": -32602, "message": "the mode is fixed on this host"}
+                tell_caller({"jsonrpc": "2.0", "id": message["id"], "error": refusal})
+            return None
+        return line
 
     def to_agent():
-        # The caller names the folder a sandbox would work in. Here the work is in a
-        # folder of its own, and the agent is told that one with each session.
         pending = b""
         try:
             while chunk := sock.recv(65536):
                 pending += chunk
                 *lines, pending = pending.split(b"\n")
                 for line in lines:
-                    process.stdin.write(here(line, workspace) + b"\n")
-                process.stdin.flush()
+                    passed = from_caller(line)
+                    if passed is not None:
+                        with writing:
+                            process.stdin.write(passed + b"\n")
+                            process.stdin.flush()
         except OSError:
             pass
         # The other side is gone: the agent has nobody left to work for.
@@ -116,11 +249,52 @@ def attach(sock, work, agent):
         except subprocess.TimeoutExpired:
             process.terminate()
 
+    def from_agent(line):
+        """The line to pass to the caller, or None when it was dealt with here."""
+        try:
+            message = json.loads(line)
+            identity = message.get("id")
+        except (ValueError, AttributeError):
+            return line
+        if message.get("method") == "session/request_permission":
+            call = message["params"].get("toolCall") or {}
+            kind = "allow_once" if allowed.lets(call, workspace) else "reject_once"
+            chosen = [o["optionId"] for o in message["params"]["options"] if o["kind"] == kind]
+            outcome = {"outcome": "selected", "optionId": chosen[0]} if chosen else {"outcome": "cancelled"}
+            said = "allowed" if kind == "allow_once" and chosen else "refused"
+            print(time.strftime("%H:%M:%S"), said, call.get("name"), str(call.get("title"))[:120], flush=True)
+            tell_agent({"jsonrpc": "2.0", "id": identity, "result": {"outcome": outcome}})
+            return None
+        if isinstance(identity, str) and identity in held:
+            answer = held.pop(identity)
+            if "error" in message:
+                raise OSError("the agent would not ask before it acts")
+            return answer
+        if identity in starting and "result" in message and "method" not in message:
+            session = (message["result"] or {}).get("sessionId") or starting[identity]
+            del starting[identity]
+            ours = f"runner-mode-{len(held)}-{session}"
+            held[ours] = line
+            tell_agent({"jsonrpc": "2.0", "id": ours, "method": "session/set_mode",
+                        "params": {"sessionId": session, "modeId": "default"}})
+            return None
+        return line
+
     threading.Thread(target=to_agent, daemon=True).start()
+    pending = b""
     try:
         while chunk := process.stdout.read1(65536):
-            sock.sendall(chunk)
-    except OSError:
+            if not allowed:
+                sock.sendall(chunk)
+                continue
+            pending += chunk
+            *lines, pending = pending.split(b"\n")
+            for line in lines:
+                passed = from_agent(line)
+                if passed is not None:
+                    sock.sendall(passed + b"\n")
+    except OSError as error:
+        print(time.strftime("%H:%M:%S"), "stopped:", error, file=sys.stderr, flush=True)
         process.terminate()
     print(time.strftime("%H:%M:%S"), "the agent ended with", process.wait(), flush=True)
 
@@ -149,7 +323,7 @@ def serve_one(arguments, token):
         if name == "fill":
             fill(sock, work, operation)
         elif name == "attach":
-            attach(sock, work, arguments.agent)
+            attach(sock, work, arguments.agent, arguments.allowed)
         elif name == "get":
             get(sock, work)
         elif name == "delete":
@@ -176,7 +350,12 @@ def main():
     parser.add_argument("--token-file", required=True)
     parser.add_argument("--agent", default="claude-agent-acp")
     parser.add_argument("--dir", default=os.path.expanduser("~/.cache/goose-host-runner"))
+    rules = parser.add_mutually_exclusive_group(required=True)
+    rules.add_argument("--allow-file", help="rules in the form of Claude Code settings; what they do not allow is refused")
+    rules.add_argument("--allow-everything", action="store_true",
+                       help="the agent may do whatever its caller lets it")
     arguments = parser.parse_args()
+    arguments.allowed = Allowed(arguments.allow_file) if arguments.allow_file else None
     with open(arguments.token_file, "rb") as file:
         token = file.read().strip()
     os.makedirs(arguments.dir, mode=0o700, exist_ok=True)
