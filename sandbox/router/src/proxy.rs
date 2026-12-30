@@ -6,7 +6,7 @@
 //! blind tunnel, or reach a different site that shares its address.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -138,6 +138,11 @@ async fn connection(
     let allowed = host
         .as_deref()
         .filter(|host| router.routes_for_host(audience, host).next().is_some());
+    if let (None, Some(host)) = (allowed, host.as_deref()) {
+        if let Some(route) = router.tunnel_for(audience, peer.ip()).await {
+            return tunnel(stream, peer, &router, route, host).await;
+        }
+    }
     let Some(host) = allowed.map(str::to_string) else {
         let target = head
             .as_deref()
@@ -188,9 +193,122 @@ async fn connection(
     Ok(())
 }
 
+/// Whether an address is out on the internet: not this machine, not a private network,
+/// not one shared between a provider's customers.
+pub fn is_public(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(v4) => {
+            let shared = v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64;
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || shared)
+        }
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => is_public(IpAddr::V4(v4)),
+            None => {
+                let first = v6.segments()[0];
+                !(v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || (first & 0xfe00) == 0xfc00
+                    || (first & 0xffc0) == 0xfe80)
+            }
+        },
+    }
+}
+
+/// Passes a connection on untouched to a host no route names, for a caller a tunnel
+/// route is open to. Only the host is known and logged; what is said inside is not.
+async fn tunnel(
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    router: &Router,
+    route: &crate::Route,
+    host: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let target = format!("{host}:443");
+    let log = |status: StatusCode, refused: Option<String>| {
+        audit(
+            peer,
+            Some(host),
+            "CONNECT",
+            &target,
+            refused.is_none().then(|| route.name.clone()),
+            crate::Outcome {
+                status,
+                refused,
+                called: None,
+                caller: None,
+            },
+        );
+    };
+    if let Err(limit) = router.count(route, peer.ip()) {
+        log(StatusCode::TOO_MANY_REQUESTS, Some(limit.to_string()));
+        stream
+            .write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n")
+            .await?;
+        return Ok(());
+    }
+    let address = match tokio::net::lookup_host(&target).await {
+        Ok(mut found) => found.find(|address| is_public(address.ip())),
+        Err(_) => None,
+    };
+    let upstream = match address {
+        Some(address) => tokio::time::timeout(HANDSHAKE_TIMEOUT, TcpStream::connect(address))
+            .await
+            .ok()
+            .and_then(Result::ok),
+        None => None,
+    };
+    let Some(mut upstream) = upstream else {
+        let why = match address {
+            Some(_) => "the host could not be reached",
+            None => "the host has no public address",
+        };
+        log(StatusCode::BAD_GATEWAY, Some(why.to_string()));
+        stream
+            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+            .await?;
+        return Ok(());
+    };
+    log(StatusCode::OK, None);
+    stream
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .await?;
+    tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::connect_host;
+    use super::{connect_host, is_public};
+
+    #[test]
+    fn only_addresses_out_on_the_internet_are_public() {
+        for private in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.83.36.49",
+            "0.0.0.0",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "::ffff:10.0.0.1",
+        ] {
+            assert!(!is_public(private.parse().unwrap()), "{private}");
+        }
+        for public in ["1.1.1.1", "140.82.121.4", "100.128.0.1", "2606:4700::1111"] {
+            assert!(is_public(public.parse().unwrap()), "{public}");
+        }
+    }
 
     #[test]
     fn only_a_connect_to_the_https_port_names_a_host() {

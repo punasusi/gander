@@ -7,6 +7,7 @@
 #   GOOSE_SANDBOX_KUBECONFIG    kubeconfig file (default: ~/.config/goose-sandbox/kubeconfig)
 #   GOOSE_SANDBOX_KUBE_CONTEXT  context in it (default: k3d-goose-sandbox)
 #   GOOSE_SANDBOX_CONFIG_DIR    holds router.toml (default: ~/.config/goose-sandbox)
+#                               and, if wanted, a folder routes.d of more route files
 #   GOOSE_SANDBOX_SECRETS_FROM_FILES  1: for a throwaway cluster, make the Secrets from
 #                               plain files in <config>/secrets. Otherwise they must be in
 #                               the cluster already (SECRETS.md) and are only checked.
@@ -149,11 +150,21 @@ manifest() {
     "${images[@]}" "${placement[@]}" "${workspace[@]}" "$1"
 }
 
+# The router's configuration: router.toml, and the files of routes.d beside it if there
+# are any, which router.toml takes in with `routes_dir = "/etc/goose-sandbox/routes.d"`.
+router_config() {
+  local more=()
+  [ ! -d "$config/routes.d" ] || more=(--from-file="$config/routes.d")
+  k -n goose-router create configmap goose-router-config --from-file=router.toml="$config/router.toml" \
+    --dry-run=client -o yaml | k apply -f - >/dev/null
+  k -n goose-router create configmap goose-router-routes "${more[@]}" \
+    --dry-run=client -o yaml | k apply -f - >/dev/null
+}
+
 if [ -n "$only" ]; then
   [ -n "$registry" ] || { echo "GOOSE_SANDBOX_ONLY needs GOOSE_SANDBOX_REGISTRY" >&2; exit 1; }
   if [ "$only" = router ]; then
-    k -n goose-router create configmap goose-router-config --from-file=router.toml="$config/router.toml" \
-      --dry-run=client -o yaml | k apply -f - >/dev/null
+    router_config
     # The file holds more than the router; only its Deployment is taken from it.
     manifest "$here/router.yaml" | awk -v RS='\n---\n' -v ORS='\n---\n' '/\nkind: Deployment\n/' | k apply -f - >/dev/null
   else
@@ -194,8 +205,7 @@ fi
 manifest "$here/router.yaml" | k apply -f - >/dev/null
 manifest "$here/spawner.yaml" | k apply -f - >/dev/null
 k -n goose-spawner rollout restart deployment/goose-spawner >/dev/null
-k -n goose-router create configmap goose-router-config --from-file=router.toml="$config/router.toml" \
-  --dry-run=client -o yaml | k apply -f - >/dev/null
+router_config
 client=${GOOSE_SANDBOX_CLIENT_NAMESPACE:-}
 if [ "${GOOSE_SANDBOX_SECRETS_FROM_FILES:-}" = 1 ]; then
   # For a throwaway cluster only: the Secrets are made from plain files in the config
@@ -223,7 +233,7 @@ else
       grep -qxF -- "$key" <<<"$keys" || missing+=("$namespace/$name: $key")
     done
   }
-  mapfile -t wanted < <(grep -v '^ *#' "$config/router.toml" | grep -o '"/secrets/[^"]*"' | tr -d '"' | sed 's#^/secrets/##' | sort -u)
+  mapfile -t wanted < <(cat "$config/router.toml" "$config"/routes.d/*.toml 2>/dev/null | grep -v '^ *#' | grep -o '"/secrets/[^"]*"' | tr -d '"' | sed 's#^/secrets/##' | sort -u)
   need goose-router goose-router-secrets "${wanted[@]}"
   need goose-parent goose-serve GOOSE_SERVER__SECRET_KEY
   [ -z "$client" ] || need "$client" goose-serve GOOSE_SERVER__SECRET_KEY

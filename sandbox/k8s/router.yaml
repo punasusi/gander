@@ -82,10 +82,13 @@ spec:
             capabilities: {drop: [ALL]}
           volumeMounts:
             - {name: config, mountPath: /etc/goose-sandbox, readOnly: true}
+            - {name: routes, mountPath: /etc/goose-sandbox/routes.d, readOnly: true}
             - {name: secrets, mountPath: /secrets, readOnly: true}
       volumes:
         - name: config
           configMap: {name: goose-router-config}
+        - name: routes
+          configMap: {name: goose-router-routes, optional: true}
         - name: secrets
           secret: {secretName: goose-router-secrets}
 ---

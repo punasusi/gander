@@ -183,3 +183,58 @@ inject = [
 # callers = [{ namespace = "tools", service_account = "sync" }]
 # allow = [{ methods = ["GET"], path_prefix = "/" }]
 # inject = [{ header = "authorization", value_prefix = "Bearer ", file = "/secrets/tickets" }]
+
+# --- More ways to add a credential ---------------------------------------------------
+#
+# Routes can also be kept one service to a file: every *.toml in this folder is read for
+# more [[route]] tables. up.sh deploys the folder routes.d beside router.toml there.
+# routes_dir = "/etc/goose-sandbox/routes.d"
+#
+# The aim is that a caller holds no secret at all. Where a client insists on being
+# given one, give it a placeholder: the router writes the real secret wherever the
+# placeholder arrives, in a header, in the user or password of Basic authentication, in
+# the query, and, with in_body, in a body of text up to 1 MiB. A credential the caller
+# sends that holds no placeholder is dropped as before.
+# [[route]]
+# name = "tracker"
+# for = "cluster"
+# host = "tracker.example"
+# callers = [{ namespace = "tools" }]
+# allow = [{ path_prefix = "/rest/api" }]
+# inject = [{ placeholder = "PLACEHOLDER_TRACKER_TOKEN", file = "/secrets/tracker-token" }]
+#   the caller is set up with user "me@example" and password "PLACEHOLDER_TRACKER_TOKEN"
+#
+# A key that goes in the query:
+# inject = [{ query = "api_key", file = "/secrets/maps-key" }]
+#
+# A token the router gets as an OAuth client: for itself, or with refresh_token_file on
+# behalf of the user who granted that.
+# inject = [{ header = "authorization", value_prefix = "Bearer ", oauth = {
+#   token_url = "https://login.example/oauth/token", client_id = "abc",
+#   client_secret_file = "/secrets/client-secret", refresh_token_file = "/secrets/refresh-token",
+#   scope = "read" } }]
+#
+# An S3-compatible store: the caller signs with keys that mean nothing, the router signs
+# again with the real ones. Uploads must not be signed piece by piece (for the aws
+# command line: `payload_signing_enabled = false` is the default over HTTPS).
+# [[route]]
+# name = "objects"
+# for = "cluster"
+# host = "objects.example"
+# callers = [{ namespace = "tools" }]
+# allow = [{ methods = ["GET", "HEAD"], path_prefix = "/reports" }]
+# aws = { access_key_file = "/secrets/objects-access-key", secret_key_file = "/secrets/objects-secret-key", region = "us-east-1", service = "s3" }
+#
+# An upstream that wants a client certificate, or is signed by an authority of its own.
+# Both are read when the router starts.
+# client_cert = { cert_file = "/secrets/client.crt", key_file = "/secrets/client.key" }
+# upstream_ca_file = "/secrets/internal-ca.crt"
+#
+# Open network access for the sandboxes the spawner granted it: connections to hosts no
+# other route names are passed on unread, to public addresses only. The log has the
+# host. Hosts that do have a route still go through it, with its rules and credential.
+# [[route]]
+# name = "open"
+# host = "*"
+# tunnel = true
+# callers = [{ namespace = "goose-sandbox", labels = { "goose/network" = "open" } }]
