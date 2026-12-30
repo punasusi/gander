@@ -1083,6 +1083,12 @@ impl Router {
             .filter(|(inject, _)| inject.in_body)
             .filter_map(|(inject, secret)| Some((inject.placeholder.as_deref()?, secret.as_str())))
             .collect();
+        // The length the caller gave holds unless the body is rewritten here. It is passed
+        // on, since some servers refuse a body sent in pieces of unknown length.
+        let mut length = request
+            .headers
+            .get("content-length")
+            .and_then(|length| length.to_str().ok()?.parse::<u64>().ok());
         if !in_body.is_empty() && !request.headers.contains_key("content-encoding") {
             let mut whole = true;
             while read.len() <= MAX_SWAPPED_BODY {
@@ -1105,22 +1111,57 @@ impl Router {
                 }
                 read = text.into_bytes();
             }
+            length = whole.then_some(read.len() as u64);
         }
 
-        let read = futures_util::stream::once(async move {
-            Ok::<_, axum::Error>(axum::body::Bytes::from(read))
-        });
-        let body = reqwest::Body::wrap_stream(read.chain(body));
-        let upstream = self
+        // A request that says it has no body is sent with none: a body of unknown length
+        // on a GET is refused by some servers, as a broken request.
+        let bodiless = read.is_empty()
+            && !request.headers.contains_key("transfer-encoding")
+            && request
+                .headers
+                .get("content-length")
+                .is_none_or(|length| length.as_bytes() == b"0");
+        let mut upstream = self
             .clients
             .get(&route.name)
             .unwrap_or(&self.client)
             .request(request.method, url)
-            .headers(headers)
-            .body(body)
-            .send()
-            .await
-            .map_err(|error| Refusal::Upstream(error.without_url().to_string()))?;
+            .headers(headers);
+        if !bodiless {
+            // A small body of known length is sent whole, as most clients send it: at
+            // least one large public API hangs up on a body that arrives as a stream.
+            if length.is_some_and(|length| length <= MAX_SWAPPED_BODY as u64) {
+                while read.len() <= MAX_SWAPPED_BODY {
+                    match body.next().await {
+                        Some(Ok(more)) => read.extend_from_slice(&more),
+                        Some(Err(_)) => {
+                            return Err(Refusal::Upstream("request ended early".into()))
+                        }
+                        None => break,
+                    }
+                }
+                upstream = upstream.body(read);
+            } else {
+                if let Some(length) = length {
+                    upstream = upstream.header("content-length", length);
+                }
+                let read = futures_util::stream::once(async move {
+                    Ok::<_, axum::Error>(axum::body::Bytes::from(read))
+                });
+                upstream = upstream.body(reqwest::Body::wrap_stream(read.chain(body)));
+            }
+        }
+        let upstream = upstream.send().await.map_err(|error| {
+            let error = error.without_url();
+            let mut why = error.to_string();
+            let mut source = std::error::Error::source(&error);
+            while let Some(cause) = source {
+                why.push_str(&format!(": {cause}"));
+                source = cause.source();
+            }
+            Refusal::Upstream(why)
+        })?;
 
         let mut response = Response::builder().status(upstream.status());
         for (name, value) in upstream.headers() {
