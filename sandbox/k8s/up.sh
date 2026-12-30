@@ -226,6 +226,44 @@ HOSTS
   fi
 }
 
+# A deployment whose image is not in the registry yet, such as a tag that is still being
+# built, would stop what runs now and start nothing. So the registry is asked first. Only
+# its clear "no such image" stops the deploy; a registry that cannot be asked does not.
+images_exist() {
+  [ -n "$registry" ] || return 0
+  local name host=${registry%%/*} path code realm service token missing=0
+  for name in "$@"; do
+    path="${registry#*/}/$name"
+    token=
+    realm=$(curl -sS -m 10 -o /dev/null -D - "https://$host/v2/" 2>/dev/null |
+      tr -d '\r' | sed -n 's/^[Ww][Ww][Ww]-[Aa]uthenticate: Bearer realm="\([^"]*\)".*/\1/p')
+    service=$(curl -sS -m 10 -o /dev/null -D - "https://$host/v2/" 2>/dev/null |
+      tr -d '\r' | sed -n 's/^[Ww][Ww][Ww]-[Aa]uthenticate: .*service="\([^"]*\)".*/\1/p')
+    if [ -n "$realm" ]; then
+      token=$(curl -sS -m 10 "$realm?service=$service&scope=repository:$path:pull" 2>/dev/null |
+        jq -r '.token // .access_token // empty' 2>/dev/null) || token=
+    fi
+    code=$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -I \
+      ${token:+-H "Authorization: Bearer $token"} \
+      -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+      "https://$host/v2/$path/manifests/$tag" 2>/dev/null) || code=000
+    case $code in
+      200) ;;
+      404)
+        echo "no image $registry/$name:$tag in the registry: is it still being built?" >&2
+        missing=1
+        ;;
+      *) echo "could not check $registry/$name:$tag (the registry answered $code); going on" >&2 ;;
+    esac
+  done
+  return $missing
+}
+case $only in
+  router) images_exist goose-sandbox-router ;;
+  spawner) images_exist goose-sandbox-spawner goose-sandbox-claude ;;
+  *) images_exist goose-sandbox-router goose-sandbox-spawner goose-sandbox-claude goose-parent ;;
+esac || exit 1
+
 if [ -n "$only" ]; then
   [ -n "$registry" ] || { echo "GOOSE_SANDBOX_ONLY needs GOOSE_SANDBOX_REGISTRY" >&2; exit 1; }
   if [ "$only" = router ]; then
