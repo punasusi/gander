@@ -56,17 +56,36 @@ def fill(sock, work, operation):
     send_line(sock, {"ok": True})
 
 
+def here(line, workspace):
+    """A session request with its folder replaced by this work's own; all else as it came."""
+    try:
+        message = json.loads(line)
+        if message.get("method") in ("session/new", "session/load"):
+            message["params"]["cwd"] = workspace
+            return json.dumps(message).encode()
+    except (ValueError, AttributeError, KeyError, TypeError):
+        pass
+    return line
+
+
 def attach(sock, work, agent):
+    workspace = os.path.join(work, "workspace")
     process = subprocess.Popen(
-        shlex.split(agent), cwd=os.path.join(work, "workspace"),
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        shlex.split(agent), cwd=workspace,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr,
     )
     send_line(sock, {"ok": True})
 
     def to_agent():
+        # The caller names the folder a sandbox would work in. Here the work is in a
+        # folder of its own, and the agent is told that one with each session.
+        pending = b""
         try:
             while chunk := sock.recv(65536):
-                process.stdin.write(chunk)
+                pending += chunk
+                *lines, pending = pending.split(b"\n")
+                for line in lines:
+                    process.stdin.write(here(line, workspace) + b"\n")
                 process.stdin.flush()
         except OSError:
             pass
@@ -86,7 +105,7 @@ def attach(sock, work, agent):
             sock.sendall(chunk)
     except OSError:
         process.terminate()
-    process.wait()
+    print(time.strftime("%H:%M:%S"), "the agent ended with", process.wait(), flush=True)
 
 
 def get(sock, work):
