@@ -20,16 +20,13 @@ if [ -d /cache/go ]; then
     [ ! -f "/cache/go/$key.tar" ] || tar -C "$HOME" -xf "/cache/go/$key.tar" 2>/dev/null || true
   done
 fi
-# Tool servers this sandbox was granted: each is a route of the router, which adds the
-# credential, so what the agent is told is an address and nothing else.
-if [ -n "${GOOSE_SANDBOX_TOOL_ROUTES:-}" ] && [ -n "${GOOSE_SANDBOX_ROUTER_URL:-}" ]; then
-  servers=""
-  for route in $GOOSE_SANDBOX_TOOL_ROUTES; do
-    servers="$servers${servers:+,}\"$route\":{\"type\":\"http\",\"url\":\"$GOOSE_SANDBOX_ROUTER_URL/$route\"}"
-  done
-  printf '{"mcpServers":{%s}}\n' "$servers" >"$HOME/.claude.json"
-fi
 # Lets the pod's own process see when the agent is gone (see the Kubernetes launcher).
 echo $$ >/tmp/.goose-sandbox-agent 2>/dev/null || true
-# Unquoted on purpose: the command may carry arguments.
-exec ${GOOSE_SANDBOX_AGENT_CMD:?the image must set GOOSE_SANDBOX_AGENT_CMD}
+: "${GOOSE_SANDBOX_AGENT_CMD:?the image must set GOOSE_SANDBOX_AGENT_CMD}"
+# Tool servers this sandbox was granted are routes of the router, which adds their
+# credential: the agent is told their addresses with each session it starts.
+if [ -n "${GOOSE_SANDBOX_TOOL_ROUTES:-}" ] && [ -n "${GOOSE_SANDBOX_ROUTER_URL:-}" ]; then
+  # Unquoted on purpose: the command may carry arguments.
+  exec goose-sandbox-tools $GOOSE_SANDBOX_AGENT_CMD
+fi
+exec $GOOSE_SANDBOX_AGENT_CMD
