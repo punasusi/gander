@@ -95,9 +95,11 @@ case $only in
 esac
 
 # Work that a deploy would cut short: sandboxes; the parent talking to its model or
-# writing to its sessions in the last five minutes, which is all that shows of a session
-# on its ACP server; and working copies changed in the last half hour. A session that
-# sits idle for longer than that between two prompts is not seen.
+# writing to its sessions in the last five minutes, which is all that shows of a turn
+# on its ACP server; a goose at work in the parent beside that server, which is also how
+# work waiting for a sandbox or for approval on a host shows; and working copies with
+# files changed in the last five minutes. A session on the server that sits idle between
+# two prompts is not seen, and loses nothing: its history is kept on the volume.
 # Restarting the spawner alone only matters to sandboxes; the router alone, to them and
 # to a parent in mid-conversation.
 if [ "${GOOSE_SANDBOX_FORCE:-}" != 1 ] && k -n goose-parent get deployment goose-parent >/dev/null 2>&1; then
@@ -117,9 +119,20 @@ if [ "${GOOSE_SANDBOX_FORCE:-}" != 1 ] && k -n goose-parent get deployment goose
     [ "$jobs" -eq 0 ] || busy+=("$jobs job(s) of the client running")
   fi
   if [ -z "$only" ]; then
-    recent=$(k -n goose-parent exec deployment/goose-parent -c goose -- \
-      find /workspace -mindepth 1 -maxdepth 1 -not -name '.*' -mmin -30 2>/dev/null | tr '\n' ' ' || true)
-    [ -z "$recent" ] || busy+=("working copies changed in the last half hour: $recent")
+    # shellcheck disable=SC2016
+    at_work='n=0; for p in /proc/[0-9]*; do c=$(tr "\0" " " <"$p/cmdline" 2>/dev/null) || continue
+      case $c in "sh -c "* | "goose serve "* | "tini "*) ;; goose\ * | */goose\ * | *goose-sandbox-acp*) n=$((n + 1)) ;; esac
+      done; echo "$n"'
+    working=0
+    for container in goose serve; do
+      here=$(k -n goose-parent exec deployment/goose-parent -c "$container" -- sh -c "$at_work" 2>/dev/null || true)
+      working=$((working + ${here:-0}))
+    done
+    [ "$working" -eq 0 ] || busy+=("$working goose process(es) at work in the parent")
+    # shellcheck disable=SC2016
+    changed='for d in /workspace/*/; do [ -z "$(find "$d" -mmin -5 -print -quit 2>/dev/null)" ] || printf "%s " "${d%/}"; done'
+    recent=$(k -n goose-parent exec deployment/goose-parent -c goose -- sh -c "$changed" 2>/dev/null || true)
+    [ -z "$recent" ] || busy+=("working copies with files changed in the last five minutes: $recent")
   fi
   if [ "${#busy[@]}" -gt 0 ]; then
     echo "The parent goose looks busy; deploying now would end that work:" >&2
