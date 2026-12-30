@@ -39,6 +39,24 @@ roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: goose-ro
 subjects:
   - {kind: ServiceAccount, name: goose-router, namespace: goose-router}
 ---
+# For a refresh token its endpoint replaces at each use: the router writes the new one
+# where it read the old one.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: goose-router-keeps-secrets, namespace: goose-router}
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [goose-router-secrets]
+    verbs: [patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: goose-router-keeps-secrets, namespace: goose-router}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: goose-router-keeps-secrets}
+subjects:
+  - {kind: ServiceAccount, name: goose-router, namespace: goose-router}
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:

@@ -213,6 +213,9 @@ inject = [
 #   token_url = "https://login.example/oauth/token", client_id = "abc",
 #   client_secret_file = "/secrets/client-secret", refresh_token_file = "/secrets/refresh-token",
 #   scope = "read" } }]
+# Where the endpoint replaces the refresh token at each use, add keep_in so the new one
+# is written to the Secret the file is mounted from, and survives a restart:
+#   keep_in = { namespace = "goose-router", secret = "goose-router-secrets", key = "refresh-token" }
 #
 # An S3-compatible store: the caller signs with keys that mean nothing, the router signs
 # again with the real ones. Uploads must not be signed piece by piece (for the aws

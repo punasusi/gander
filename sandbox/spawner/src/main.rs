@@ -114,6 +114,10 @@ struct Wanted {
     /// Run on this machine and not in a sandbox.
     #[serde(default)]
     host: String,
+    /// A name the caller gives its request, shown to whoever approves work on a host so
+    /// they can tell this request from another of the same job.
+    #[serde(default)]
+    request: String,
 }
 
 /// A sandbox as this service will make it.
@@ -746,9 +750,21 @@ async fn connection(
                     ..
                 }) => {
                     let wait = Duration::from_secs(settings.approval_wait_seconds);
-                    hosts
-                        .create(&host, &job, workspace_bytes, wait, &mut reader)
-                        .await
+                    let named = wanted.request.len() <= 80
+                        && wanted
+                            .request
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+                    if named {
+                        let work = hosts::Work {
+                            host: &host,
+                            job: &job,
+                            request: &wanted.request,
+                        };
+                        hosts.create(work, workspace_bytes, wait, &mut reader).await
+                    } else {
+                        Err("the request's name is not a plain name".to_string())
+                    }
                 }
                 Ok(granted) => create(&settings, workspace_bytes, &granted, &mut reader).await,
                 Err(refused) => Err(refused),
@@ -870,6 +886,7 @@ mod tests {
                     open: false,
                     tools: vec![],
                     host: String::new(),
+                    request: String::new(),
                 },
             })
         );

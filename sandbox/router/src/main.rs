@@ -433,6 +433,18 @@ struct Oauth {
     client_secret_file: Option<String>,
     refresh_token_file: Option<String>,
     scope: Option<String>,
+    /// Where a refresh token the endpoint replaces is written, for endpoints that let
+    /// each be used once: the Secret value `refresh_token_file` is mounted from, so the
+    /// router still holds a usable one after a restart. Needs `[cluster]`.
+    keep_in: Option<Kept>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Kept {
+    namespace: String,
+    secret: String,
+    key: String,
 }
 
 impl Oauth {
@@ -472,6 +484,11 @@ impl Oauth {
             .json()
             .await
             .map_err(|error| error.without_url().to_string())?;
+        // Some endpoints answer 200 and say in the body that they refused.
+        if granted["ok"] == false {
+            let why = granted["error"].as_str().unwrap_or("no reason given");
+            return Err(format!("the token endpoint refused: {why}"));
+        }
         let token = granted["access_token"]
             .as_str()
             .ok_or("no access token in the answer")?;
@@ -804,6 +821,23 @@ impl Router {
             )
             .await?;
         if let (Some((filed, _)), Some(renewed)) = (refresh, renewed) {
+            if let Some(kept) = &oauth.keep_in {
+                let written = match &self.pods {
+                    Some(pods) => {
+                        pods.keep(&kept.namespace, &kept.secret, &kept.key, &renewed)
+                            .await
+                    }
+                    None => Err("no [cluster] to write it to".to_string()),
+                };
+                // The token still works until the router restarts; after that only the
+                // written one would.
+                if let Err(error) = written {
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({"oauth": key, "error": format!("the renewed refresh token was not kept: {error}")})
+                    );
+                }
+            }
             self.refresh_tokens
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
