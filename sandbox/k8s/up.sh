@@ -183,6 +183,49 @@ router_config() {
     --dry-run=client -o yaml | k apply -f - >/dev/null
 }
 
+host_runners() {
+  # Runners on hosts come from outside the cluster and whoever approves their work from the
+  # client namespace: each gets a way in to its own listener and to nothing else.
+  if [ -n "${GOOSE_SANDBOX_HOSTS:-}" ]; then
+    k apply -f - >/dev/null <<HOSTS
+apiVersion: v1
+kind: Service
+metadata: {name: goose-spawner-hosts, namespace: goose-spawner}
+spec:
+  type: NodePort
+  selector: {app: goose-spawner}
+  ports: [{port: 8091, targetPort: 8091}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: spawner-ingress-host-runners, namespace: goose-spawner}
+spec:
+  podSelector: {matchLabels: {app: goose-spawner}}
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{ipBlock: {cidr: 0.0.0.0/0}}]
+      ports: [{protocol: TCP, port: 8091}]
+    - from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ${GOOSE_SANDBOX_CLIENT_NAMESPACE:-goose-none}}}}]
+      ports: [{protocol: TCP, port: 8092}]
+HOSTS
+    # Where the cluster's network is Cilium, machines that are nodes, and callers from
+    # outside, are not addresses to it but kinds of caller, and are let in as such.
+    if k get crd ciliumnetworkpolicies.cilium.io >/dev/null 2>&1; then
+      k apply -f - >/dev/null <<HOSTS
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata: {name: spawner-ingress-host-runners, namespace: goose-spawner}
+spec:
+  endpointSelector: {matchLabels: {app: goose-spawner}}
+  ingress:
+    - fromEntities: [host, remote-node, world]
+      toPorts: [{ports: [{port: "8091", protocol: TCP}]}]
+HOSTS
+    fi
+    echo "host runners dial in to node port $(k -n goose-spawner get service goose-spawner-hosts -o jsonpath='{.spec.ports[0].nodePort}')"
+  fi
+}
+
 if [ -n "$only" ]; then
   [ -n "$registry" ] || { echo "GOOSE_SANDBOX_ONLY needs GOOSE_SANDBOX_REGISTRY" >&2; exit 1; }
   if [ "$only" = router ]; then
@@ -193,6 +236,7 @@ if [ -n "$only" ]; then
     # The quota goes with the spawner: it counts what the spawner's sandboxes may use.
     manifest "$here/router.yaml" | awk -v RS='\n---\n' -v ORS='\n---\n' '/\nkind: ResourceQuota\n/' | k apply -f - >/dev/null
     manifest "$here/spawner.yaml" | k apply -f - >/dev/null
+    host_runners
   fi
   k -n "goose-$only" rollout restart "deployment/goose-$only" >/dev/null
   k -n "goose-$only" rollout status "deployment/goose-$only" --timeout=180s
@@ -227,46 +271,7 @@ fi
 manifest "$here/router.yaml" | k apply -f - >/dev/null
 manifest "$here/spawner.yaml" | k apply -f - >/dev/null
 k -n goose-spawner rollout restart deployment/goose-spawner >/dev/null
-# Runners on hosts come from outside the cluster and whoever approves their work from the
-# client namespace: each gets a way in to its own listener and to nothing else.
-if [ -n "${GOOSE_SANDBOX_HOSTS:-}" ]; then
-  k apply -f - >/dev/null <<HOSTS
-apiVersion: v1
-kind: Service
-metadata: {name: goose-spawner-hosts, namespace: goose-spawner}
-spec:
-  type: NodePort
-  selector: {app: goose-spawner}
-  ports: [{port: 8091, targetPort: 8091}]
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata: {name: spawner-ingress-host-runners, namespace: goose-spawner}
-spec:
-  podSelector: {matchLabels: {app: goose-spawner}}
-  policyTypes: [Ingress]
-  ingress:
-    - from: [{ipBlock: {cidr: 0.0.0.0/0}}]
-      ports: [{protocol: TCP, port: 8091}]
-    - from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ${GOOSE_SANDBOX_CLIENT_NAMESPACE:-goose-none}}}}]
-      ports: [{protocol: TCP, port: 8092}]
-HOSTS
-  # Where the cluster's network is Cilium, machines that are nodes, and callers from
-  # outside, are not addresses to it but kinds of caller, and are let in as such.
-  if k get crd ciliumnetworkpolicies.cilium.io >/dev/null 2>&1; then
-    k apply -f - >/dev/null <<HOSTS
-apiVersion: cilium.io/v2
-kind: CiliumNetworkPolicy
-metadata: {name: spawner-ingress-host-runners, namespace: goose-spawner}
-spec:
-  endpointSelector: {matchLabels: {app: goose-spawner}}
-  ingress:
-    - fromEntities: [host, remote-node, world]
-      toPorts: [{ports: [{port: "8091", protocol: TCP}]}]
-HOSTS
-  fi
-  echo "host runners dial in to node port $(k -n goose-spawner get service goose-spawner-hosts -o jsonpath='{.spec.ports[0].nodePort}')"
-fi
+host_runners
 router_config
 client=${GOOSE_SANDBOX_CLIENT_NAMESPACE:-}
 if [ "${GOOSE_SANDBOX_SECRETS_FROM_FILES:-}" = 1 ]; then

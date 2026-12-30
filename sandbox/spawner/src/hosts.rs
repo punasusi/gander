@@ -214,10 +214,19 @@ impl Hosts {
             )
             .await?;
         let copied = tokio::io::copy(&mut reader.take(workspace_bytes), &mut stream).await;
-        if !copied.is_ok_and(|bytes| bytes == workspace_bytes) {
-            return Err("filling the workspace on the host failed".into());
+        let filled = match copied {
+            Ok(bytes) if bytes == workspace_bytes => {
+                Self::agreed(&mut stream, "filling the workspace").await
+            }
+            _ => Err("filling the workspace on the host failed".to_string()),
+        };
+        if let Err(error) = filled {
+            // Whoever asked may have left while the work waited for its approval: the
+            // host keeps nothing of work that never started.
+            drop(stream);
+            let _ = self.delete(host, &id).await;
+            return Err(error);
         }
-        Self::agreed(&mut stream, "filling the workspace").await?;
         if let Ok(mut work) = self.work.lock() {
             work.insert(id.clone(), host.to_string());
         }
