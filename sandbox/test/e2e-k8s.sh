@@ -285,6 +285,16 @@ if admin -n goose-parent get deployment goose-parent >/dev/null 2>&1; then
   check "a push goes to the fork where a host has one" "https://git.example.test/bot/repo.git https://github.com/org/repo.git" \
     "$(in_parent 'cd /tmp && rm -rf e2e-fork && git init -q e2e-fork && cd e2e-fork && git checkout -q -b w && export GOOSE_PUSH_FORKS="git.example.test=bot" \
       && git config goose.pushurl https://git.example.test/org/repo.git && a=$(goose-push -n) && git config goose.pushurl https://github.com/org/repo.git && echo "$a $(goose-push -n)"')"
+  check "a working copy is worked on again with new settings, and removed" "b- gone refused" \
+    "$(in_parent 'rm -rf /tmp/e2e-code /tmp/e2e-work && mkdir -p /tmp/e2e-code /tmp/e2e-work/other && git init -q /tmp/e2e-code/repo \
+      && git -C /tmp/e2e-code/repo -c user.name=e -c user.email=e@x commit -q --allow-empty -m x \
+      && export GOOSE_CODE_DIR=/tmp/e2e-code GOOSE_WORK_DIR=/tmp/e2e-work \
+      && copy=$(GOOSE_SANDBOX_JOB=a GOOSE_SANDBOX_MODEL=small goose-workspace repo) \
+      && again=$(GOOSE_SANDBOX_JOB=b goose-workspace -w "$copy") && [ "$again" = "$copy" ] \
+      && set=$(git -C "$copy" config goose.sandbox.job)-$(git -C "$copy" config goose.sandbox.model || true) \
+      && goose-workspace -d "$copy" && { [ -e "$copy" ] && left=left || left=gone; } \
+      && { goose-workspace -d /tmp/e2e-work/other 2>/dev/null && other=removed || other=refused; } \
+      && echo "$set $left $other"; rm -rf /tmp/e2e-code /tmp/e2e-work')"
   # Where the configuration has a push route that allows new branches only, a push that
   # would move a branch is refused by the router, before anything reaches the host.
   guarded=$(python3 - "$config/router.toml" <<'ROUTE'
