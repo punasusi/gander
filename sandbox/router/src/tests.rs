@@ -1026,6 +1026,37 @@ async fn a_route_with_callers_is_only_for_the_pods_it_describes() {
     assert_eq!(open.status(), StatusCode::OK);
 }
 
+#[tokio::test]
+async fn a_pod_the_cluster_lists_a_moment_late_is_still_its_caller() {
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = asked.clone();
+    let cluster = serve(axum::Router::new().fallback(move || {
+        let count = count.clone();
+        async move {
+            let items = if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
+                serde_json::json!([])
+            } else {
+                serde_json::json!([{
+                    "metadata": {"namespace": "work", "name": "runner-1", "labels": {"tier": "paid"}},
+                    "spec": {"serviceAccountName": "runner"},
+                    "status": {"phase": "Running", "podIP": "127.0.0.1"},
+                }])
+            };
+            Response::new(Body::from(serde_json::json!({ "items": items }).to_string()))
+        }
+    }))
+    .await;
+    let secret = secret_file("late", "real-secret");
+    let paid = router_with_callers(cluster, &secret).await;
+    let answered = client()
+        .get(format!("{paid}/paid/thing"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answered.status(), StatusCode::OK);
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 3);
+}
+
 #[test]
 fn callers_need_a_cluster_to_ask_and_a_cluster_route_needs_callers() {
     let config = |text: &str| toml::from_str::<Config>(text).unwrap().check();
