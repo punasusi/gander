@@ -17,6 +17,11 @@ use serde::Deserialize;
 const KNOWN_FOR: Duration = Duration::from_secs(20);
 /// A pod that has just started may not be listed yet.
 const UNKNOWN_FOR: Duration = Duration::from_secs(2);
+/// A pod can call before the cluster lists its address, in its first second or two. So
+/// an address nobody holds is asked about again, this often and this far apart, before
+/// the answer is that nobody does.
+const ASKED_AGAIN: u32 = 4;
+const ASKED_AGAIN_AFTER: Duration = Duration::from_millis(500);
 
 #[derive(Debug, PartialEq)]
 pub struct Pod {
@@ -160,11 +165,18 @@ impl Pods {
                 }
             }
         }
-        let pod = match self.ask(address).await {
-            Ok(pod) => pod.map(Arc::new),
-            Err(error) => {
-                eprintln!("{}", serde_json::json!({"cluster": "pods", "error": error}));
-                None
+        let mut asked = 0;
+        let pod = loop {
+            match self.ask(address).await {
+                Ok(None) if asked < ASKED_AGAIN => {
+                    asked += 1;
+                    tokio::time::sleep(ASKED_AGAIN_AFTER).await;
+                }
+                Ok(pod) => break pod.map(Arc::new),
+                Err(error) => {
+                    eprintln!("{}", serde_json::json!({"cluster": "pods", "error": error}));
+                    break None;
+                }
             }
         };
         self.seen
