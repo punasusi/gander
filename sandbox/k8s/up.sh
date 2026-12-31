@@ -125,8 +125,8 @@ if [ "${GOOSE_SANDBOX_FORCE:-}" != 1 ] && k -n goose-parent get deployment goose
       done; echo "$n"'
     working=0
     for container in goose serve; do
-      here=$(k -n goose-parent exec deployment/goose-parent -c "$container" -- sh -c "$at_work" 2>/dev/null || true)
-      working=$((working + ${here:-0}))
+      found=$(k -n goose-parent exec deployment/goose-parent -c "$container" -- sh -c "$at_work" 2>/dev/null || true)
+      working=$((working + ${found:-0}))
     done
     [ "$working" -eq 0 ] || busy+=("$working goose process(es) at work in the parent")
     # shellcheck disable=SC2016
