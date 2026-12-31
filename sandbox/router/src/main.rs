@@ -313,11 +313,16 @@ struct Rule {
 }
 
 /// What a push through a rule may do: nothing but make new branches whose names start
-/// like this. An existing branch is never moved or deleted, and no tag is touched.
+/// like this. No branch is ever deleted, and no tag is touched.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Push {
     new_branches: String,
+    /// A branch of that name that exists already may be moved as well, so that work on
+    /// it can go on. The router cannot tell whether such a push keeps the branch's
+    /// history: where that matters, the host's branch protection has to refuse it.
+    #[serde(default)]
+    may_move: bool,
 }
 
 /// A push states what it wants done to which refs before it sends any objects. More than
@@ -382,7 +387,7 @@ impl Push {
                 update.name, self.new_branches
             ));
         }
-        if !zero(&update.old) {
+        if !zero(&update.old) && !self.may_move {
             return Err(format!("{} exists already", update.name));
         }
         if zero(&update.new) {

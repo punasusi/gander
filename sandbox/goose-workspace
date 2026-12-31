@@ -3,9 +3,15 @@
 # it is. The volume is only read: someone else owns it and may fetch into it at any time.
 #
 # usage: goose-workspace <repository> [ref]
+#        goose-workspace -w <copy>   work on in a copy made earlier, and print where it is
+#        goose-workspace -d <copy>   remove a copy made earlier
 #   <repository>  directory under the code volume (GOOSE_CODE_DIR, default /code)
 #   [ref]         what to start from. Defaults to the newest commit the volume has fetched
 #                 for its default branch, or its checked-out commit if it has no remote.
+#                 `fork/<branch>` is a branch where goose-push sends work, such as the one
+#                 an open pull request is made from: it is fetched through the router and
+#                 keeps its name, so that goose-push adds to it.
+#   <copy>        a directory this script made (in GOOSE_WORK_DIR, default /workspace)
 #
 # What the sandboxes of work in this copy ask for is taken from the environment, if set,
 # and kept with the copy (`git config goose.sandbox.*`):
@@ -16,16 +22,51 @@
 #   GOOSE_SANDBOX_CODE     `read` to have the code volume at /code, read-only
 #   GOOSE_SANDBOX_TOOLS    tool servers to have, by the names of their routes
 #   GOOSE_SANDBOX_HOST     run on this named machine and not in a sandbox
+# With -w they are set anew: what the work before asked for does not carry over.
 set -euo pipefail
+
+work_dir=${GOOSE_WORK_DIR:-/workspace}
+
+settings() {
+  local setting name
+  for setting in job model billing network code tools host; do
+    name=GOOSE_SANDBOX_${setting^^}
+    git config --unset-all "goose.sandbox.$setting" || true
+    [ -z "${!name:-}" ] || git config "goose.sandbox.$setting" "${!name}"
+  done
+}
+
+case ${1:-} in
+  -w | -d)
+    work=$(realpath -e -- "${2:?usage: goose-workspace $1 <copy>}" 2>/dev/null) \
+      || { echo "goose-workspace: there is no $2" >&2; exit 1; }
+    if [ "$(dirname "$work")" != "$(realpath -e -- "$work_dir")" ] \
+      || [ "$(git -C "$work" config --local --get goose.workspace 2>/dev/null)" != true ]; then
+      echo "goose-workspace: $2 is not a copy goose-workspace made in $work_dir" >&2
+      exit 1
+    fi
+    if [ "$1" = -d ]; then
+      rm -rf -- "$work"
+      exit 0
+    fi
+    cd "$work"
+    settings
+    echo "$work"
+    exit 0
+    ;;
+esac
 
 source_dir=${GOOSE_CODE_DIR:-/code}/${1:?usage: goose-workspace <repository> [ref]}
 ref=${2:-}
 git -C "$source_dir" rev-parse --git-dir >/dev/null 2>&1 \
   || { echo "goose-workspace: no git repository at $source_dir" >&2; exit 1; }
 
-work="${GOOSE_WORK_DIR:-/workspace}/$(basename "$1")-$(date +%Y%m%d-%H%M%S)"
+work="$work_dir/$(basename "$1")-$(date +%Y%m%d-%H%M%S)"
 git clone --quiet --no-hardlinks "$source_dir" "$work"
+# Nothing is left behind of a copy that could not be finished.
+trap 'rm -rf -- "$work"' ERR
 cd "$work"
+git config goose.workspace true
 
 # A clone brings the volume's own branches, but what a fetch there updates is its
 # remote-tracking refs. They are brought along as `upstream/...`.
@@ -51,11 +92,12 @@ if [ -z "$ref" ]; then
     ref="upstream/${default#origin/}"
   fi
 fi
-if [ -n "$ref" ]; then
-  git checkout --quiet -b "work-$(basename "$work")" "$ref"
-fi
-for setting in job model billing network code tools host; do
-  name=GOOSE_SANDBOX_${setting^^}
-  [ -z "${!name:-}" ] || git config "goose.sandbox.$setting" "${!name}"
-done
+case $ref in
+  fork/*)
+    goose-push -f "${ref#fork/}" >&2
+    git checkout --quiet -b "${ref#fork/}" "$ref"
+    ;;
+  ?*) git checkout --quiet -b "work-$(basename "$work")" "$ref" ;;
+esac
+settings
 echo "$work"

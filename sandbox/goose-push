@@ -11,6 +11,7 @@
 # branch protection.
 #
 # usage: goose-push [-n] [branch]  (in a goose-workspace clone; default: the current branch)
+#        goose-push -f <branch>    fetch a branch from where work is pushed, as fork/<branch>
 #   -n                  only print where the branch would be pushed
 #   GOOSE_ROUTER_URL    the router's listener for the parent, where its authority is fetched
 #   GOOSE_ROUTER_PROXY  the router's HTTPS proxy for the parent
@@ -20,7 +21,11 @@
 set -euo pipefail
 
 only_print=false
-if [ "${1:-}" = -n ]; then only_print=true; shift; fi
+fetch=false
+case ${1:-} in
+  -n) only_print=true; shift ;;
+  -f) fetch=true; shift; : "${1:?usage: goose-push -f <branch>}" ;;
+esac
 
 router=${GOOSE_ROUTER_URL:?set GOOSE_ROUTER_URL to the router listener for the parent}
 proxy=${GOOSE_ROUTER_PROXY:?set GOOSE_ROUTER_PROXY to the router proxy for the parent}
@@ -42,6 +47,11 @@ trap 'rm -f "$authority"' EXIT
 curl -fsS -m 10 -o "$authority" "$router/ca.pem" \
   || { echo "goose-push: cannot reach the router at $router" >&2; exit 1; }
 
-git -c http.proxy="$proxy" -c http.sslCAInfo="$authority" -c credential.helper= \
-  push "$url" "HEAD:refs/heads/$branch"
+through_router=(-c http.proxy="$proxy" -c http.sslCAInfo="$authority" -c credential.helper=)
+if $fetch; then
+  git "${through_router[@]}" fetch --quiet "$url" "+refs/heads/$branch:refs/remotes/fork/$branch"
+  echo "fetched $branch from $url"
+  exit 0
+fi
+git "${through_router[@]}" push "$url" "HEAD:refs/heads/$branch"
 echo "pushed $branch to $url"

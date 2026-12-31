@@ -750,6 +750,10 @@ fn reads_what_a_push_asks_for() {
 }
 
 async fn router_for_new_branches() -> String {
+    router_for_pushes(r#"{ new_branches = "work-" }"#).await
+}
+
+async fn router_for_pushes(push: &str) -> String {
     let upstream = serve(axum::Router::new().fallback(upstream)).await;
     let config: Config = toml::from_str(&format!(
         r#"
@@ -758,12 +762,36 @@ async fn router_for_new_branches() -> String {
         name = "push"
         prefix = "/git"
         upstream = "http://{upstream}"
-        allow = [{{ methods = ["POST"], path_prefix = "/org/repo.git/git-receive-pack", push = {{ new_branches = "work-" }} }}]
+        allow = [{{ methods = ["POST"], path_prefix = "/org/repo.git/git-receive-pack", push = {push} }}]
         "#
     ))
     .unwrap();
     let address = serve(app(super::router(config).unwrap(), Audience::Sandbox)).await;
     format!("http://{address}/git/org/repo.git/git-receive-pack")
+}
+
+#[tokio::test]
+async fn a_push_may_move_a_branch_of_the_agreed_name_where_the_rule_says_so() {
+    let push = router_for_pushes(r#"{ new_branches = "work-", may_move = true }"#).await;
+    let send = |body: Vec<u8>| client().post(&push).body(body).send();
+
+    for allowed in [
+        push_body(&[(NONE, ONE, "refs/heads/work-a")]),
+        push_body(&[(ONE, TWO, "refs/heads/work-a")]),
+    ] {
+        assert_eq!(send(allowed).await.unwrap().status(), 200);
+    }
+    for refused in [
+        push_body(&[(ONE, NONE, "refs/heads/work-a")]),
+        push_body(&[(ONE, TWO, "refs/heads/main")]),
+        push_body(&[(ONE, TWO, "refs/tags/work-a")]),
+        push_body(&[
+            (ONE, TWO, "refs/heads/work-a"),
+            (ONE, TWO, "refs/heads/main"),
+        ]),
+    ] {
+        assert_eq!(send(refused).await.unwrap().status(), 403);
+    }
 }
 
 #[tokio::test]

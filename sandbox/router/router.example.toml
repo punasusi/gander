@@ -109,7 +109,9 @@ proxy_listen = "0.0.0.0:8083"
 # `push = { new_branches = "work-" }` on the receive-pack rule narrows what a push may do
 # to making new branches whose names start that way, as goose-workspace names them. The
 # router then refuses a push that moves or deletes any branch, or touches a tag,
-# whatever the credential would allow.
+# whatever the credential would allow. With `may_move = true` beside it, a branch of that
+# name that exists already may be moved too, so that work on an open pull request can go
+# on; the router cannot tell a push that rewrites such a branch from one that adds to it.
 # [[route]]
 # name = "github-push"
 # for = "parent"
