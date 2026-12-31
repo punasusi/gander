@@ -153,6 +153,12 @@ rm -f "$run_dir/workspace.tar"
 [[ $answer =~ \"id\":\"([0-9a-f-]{36})\" ]] || { echo "goose-sandbox: no sandbox id" >&2; exit 1; }
 id=${BASH_REMATCH[1]}
 printf '%s\n' "$id" >"$run_dir/sandbox-id"
+# A working copy keeps a list of the sandboxes its work was given, for whoever asks
+# afterwards whether a step ran in one (goose-workspace -s). Kept beside its history, it
+# is in no commit, patch or sandbox.
+if copy_git=$(git -C "$src" rev-parse --absolute-git-dir 2>/dev/null); then
+  printf '%s %s %s\n' "$(date +%s)" "${job:--}" "$id" >>"$copy_git/goose-sandboxes" || true
+fi
 
 if ! ask "{\"op\":\"attach\",\"id\":\"$id\"}"; then
   echo "goose-sandbox: the spawner refused: $answer" >&2
