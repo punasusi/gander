@@ -71,7 +71,16 @@ ref=${2:-}
 git -C "$source_dir" rev-parse --git-dir >/dev/null 2>&1 \
   || { echo "goose-workspace: no git repository at $source_dir" >&2; exit 1; }
 
+# Two copies asked for in the same second each get a directory of their own. The name
+# is taken with a file beside it, since git does not make its directory in one step.
 work="$work_dir/$(basename "$1")-$(date +%Y%m%d-%H%M%S)"
+[ -d "$work_dir" ] || { echo "goose-workspace: there is no $work_dir" >&2; exit 1; }
+taken=1
+until [ ! -e "$work" ] && (set -C && : >"$work.taken") 2>/dev/null; do
+  taken=$((taken + 1))
+  work="${work%-n[0-9]*}-n$taken"
+done
+trap 'rm -f -- "$work.taken"' EXIT
 git clone --quiet --no-hardlinks "$source_dir" "$work"
 # Nothing is left behind of a copy that could not be finished.
 trap 'rm -rf -- "$work"' ERR
