@@ -1535,3 +1535,135 @@ async fn a_tunnel_leads_out_only_and_only_for_its_callers() {
     assert_eq!(answer(proxy_for("open").await).await, "HTTP/1.1 502");
     assert_eq!(answer(proxy_for("closed").await).await, "HTTP/1.1 403");
 }
+
+/// A router whose `ssh` is a script: it turns the login `first` down, and for any other
+/// prints the command it was given and ends with 3.
+async fn router_with_ssh(name: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let folder =
+        std::env::temp_dir().join(format!("goose-router-ssh-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let program = folder.join("ssh");
+    std::fs::write(
+        &program,
+        "#!/bin/sh\nfor last; do :; done\ncase \"$*\" in *first@10.0.0.5*) \
+         echo 'first@10.0.0.5: Permission denied (publickey).' >&2; exit 255;; esac\n\
+         [ \"$last\" != wait ] || sleep 30\n\
+         echo \"ran: $last\"; echo oops >&2; exit 3\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let cluster = serve(axum::Router::new().fallback(|request: Request| async move {
+        let address = request
+            .uri()
+            .query()
+            .unwrap()
+            .rsplit("%3D")
+            .next()
+            .unwrap()
+            .to_string();
+        Response::new(Body::from(
+            serde_json::json!({"items": [{
+                "metadata": {"namespace": "work", "name": "runner-1",
+                    "labels": {"goose/job": "look"},
+                    "annotations": {"goose/ssh-hosts": "web=10.0.0.5,far=192.0.2.7"}},
+                "spec": {"serviceAccountName": "runner"},
+                "status": {"phase": "Running", "podIP": address},
+            }]})
+            .to_string(),
+        ))
+    }))
+    .await;
+    let config: Config = toml::from_str(&format!(
+        r#"
+        listen = "127.0.0.1:0"
+        [cluster]
+        api = {{ url = "http://{cluster}" }}
+        [ssh]
+        callers = [{{ namespace = "work", labels = {{ "goose/job" = "look" }} }}]
+        key_file = "/keys/machines"
+        logins = ["first", "second"]
+        direct = ["10.0.0.0/16"]
+        pins_file = "{folder}/pins"
+        program = "{folder}/ssh"
+        "#,
+        folder = folder.display()
+    ))
+    .unwrap();
+    format!(
+        "http://{}",
+        serve(app(super::router(config).unwrap(), Audience::Sandbox)).await
+    )
+}
+
+#[tokio::test]
+async fn a_command_runs_on_a_machine_the_pod_was_given_with_the_login_it_takes() {
+    let router = router_with_ssh("runs").await;
+    let answer = client()
+        .post(format!("{router}/ssh/web"))
+        .body("uptime -p")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert_eq!(answer.headers()["x-fleet-ssh-exit"], "3");
+    assert_eq!(answer.headers()["x-fleet-ssh-stdout"], "15");
+    assert_eq!(answer.headers()["x-fleet-ssh-cut"], "0");
+    assert_eq!(answer.text().await.unwrap(), "ran: uptime -p\noops\n");
+}
+
+#[tokio::test]
+async fn a_machine_the_pod_was_not_given_or_outside_the_ranges_is_not_reached() {
+    let router = router_with_ssh("refuses").await;
+    for name in ["other", "far", ""] {
+        let answer = client()
+            .post(format!("{router}/ssh/{name}"))
+            .body("uptime")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            answer.headers()["x-fleet-ssh-error"],
+            "host not allowed",
+            "{name}"
+        );
+    }
+    let long = client()
+        .post(format!("{router}/ssh/web?timeout=901"))
+        .body("uptime")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(long.status(), StatusCode::BAD_REQUEST);
+    let got = client()
+        .get(format!("{router}/ssh/web"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(got.status(), StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test]
+async fn a_command_that_takes_too_long_is_ended() {
+    let router = router_with_ssh("ends").await;
+    let answer = client()
+        .post(format!("{router}/ssh/web?timeout=1"))
+        .body("wait")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.headers()["x-fleet-ssh-error"], "timed out after 1s");
+}
+
+#[tokio::test]
+async fn ssh_is_not_for_a_pod_its_callers_do_not_describe() {
+    let router = router_with_callers(fake_cluster("paid").await, &secret_file("nossh", "s")).await;
+    let answer = client()
+        .post(format!("{router}/ssh/web"))
+        .body("uptime")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), StatusCode::FORBIDDEN);
+}

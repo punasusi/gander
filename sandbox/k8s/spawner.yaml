@@ -73,6 +73,7 @@ spec:
             # Work on named machines outside the cluster: off unless hosts are named.
             - {name: GOOSE_SPAWNER_HOSTS, value: ""}
             - {name: GOOSE_SPAWNER_HOST_JOBS, value: ""}
+            - {name: GOOSE_SPAWNER_SSH_JOBS, value: ""}
             - {name: GOOSE_SPAWNER_HOSTS_LISTEN, value: "0.0.0.0:8091"}
             - {name: GOOSE_SPAWNER_APPROVALS_LISTEN, value: "0.0.0.0:8092"}
             - {name: HOME, value: /tmp}

@@ -29,6 +29,7 @@ pub struct Pod {
     pub name: String,
     pub service_account: String,
     pub labels: HashMap<String, String>,
+    pub annotations: HashMap<String, String>,
 }
 
 /// Which pods a route is for. A pod must match everything that is given.
@@ -225,19 +226,23 @@ fn pod_at(list: &serde_json::Value, address: IpAddr) -> Option<Pod> {
         return None;
     }
     let text = |value: &serde_json::Value| value.as_str().map(str::to_string);
-    Some(Pod {
-        namespace: text(&pod["metadata"]["namespace"])?,
-        name: text(&pod["metadata"]["name"])?,
-        service_account: text(&pod["spec"]["serviceAccountName"]).unwrap_or_default(),
-        labels: pod["metadata"]["labels"]
+    let texts = |values: &serde_json::Value| -> HashMap<String, String> {
+        values
             .as_object()
-            .map(|labels| {
-                labels
+            .map(|values| {
+                values
                     .iter()
                     .filter_map(|(name, value)| Some((name.clone(), text(value)?)))
                     .collect()
             })
-            .unwrap_or_default(),
+            .unwrap_or_default()
+    };
+    Some(Pod {
+        namespace: text(&pod["metadata"]["namespace"])?,
+        name: text(&pod["metadata"]["name"])?,
+        service_account: text(&pod["spec"]["serviceAccountName"]).unwrap_or_default(),
+        labels: texts(&pod["metadata"]["labels"]),
+        annotations: texts(&pod["metadata"]["annotations"]),
     })
 }
 

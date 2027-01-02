@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Runs a command on one of the machines this sandbox was given, over SSH. The sandbox
+# holds no key and opens no connection: the router does both, and only to those machines.
+#
+# usage: fleet-ssh [-t <seconds>] <name> -- <command>
+#        fleet-ssh                      lists the machines by name
+#
+# The command's output and exit code are passed on. When no command ran, this prints one
+# line starting `fleet-ssh: ` and exits 255.
+set -uo pipefail
+
+fail() { echo "fleet-ssh: $1" >&2; exit 255; }
+
+if [ $# -eq 0 ]; then
+  printf '%s\n' "${GOOSE_SANDBOX_SSH_HOSTS:-}" | tr ',' '\n' | sed '/^$/d; s/=.*//'
+  exit 0
+fi
+seconds=120
+if [ "$1" = -t ]; then
+  seconds=${2:-}
+  shift 2 || fail "usage: fleet-ssh [-t <seconds>] <name> -- <command>"
+fi
+name=${1:-}
+[ "${2:-}" = -- ] && [ $# -ge 3 ] && [[ $name =~ ^[A-Za-z0-9.-]+$ ]] && [[ $seconds =~ ^[0-9]+$ ]] \
+  || fail "usage: fleet-ssh [-t <seconds>] <name> -- <command>"
+shift 2
+[ -n "${GOOSE_SANDBOX_SSH_HOSTS:-}" ] || fail "not available for this job"
+
+got=$(mktemp -d)
+trap 'rm -rf "$got"' EXIT
+status=$(printf '%s' "$*" | curl -sS --noproxy '*' --max-time $((seconds + 60)) \
+  -X POST --data-binary @- -H 'content-type: text/plain' \
+  -D "$got/head" -o "$got/body" -w '%{http_code}' \
+  "${GOOSE_SANDBOX_ROUTER_URL:?}/ssh/$name?timeout=$seconds" 2>"$got/curl") \
+  || fail "the router did not answer: $(tr -d '\r' <"$got/curl" | tail -1)"
+header() { tr -d '\r' <"$got/head" | sed -n "s/^$1: //Ip" | tail -1; }
+case $status in
+  200) ;;
+  403 | 404) fail "not available for this job" ;;
+  *) fail "the router refused: $(head -c 300 "$got/body")" ;;
+esac
+error=$(header x-fleet-ssh-error)
+[ -z "$error" ] || fail "$error: $name"
+out=$(header x-fleet-ssh-stdout)
+head -c "$out" "$got/body"
+tail -c "+$((out + 1))" "$got/body" >&2
+[ "$(header x-fleet-ssh-cut)" != 1 ] || echo "fleet-ssh: output cut at 1 MB: $name" >&2
+exit "$(header x-fleet-ssh-exit)"

@@ -13,6 +13,9 @@
 #   GOOSE_SANDBOX_NETWORK    `open` to reach hosts the router has no route for
 #   GOOSE_SANDBOX_CODE       `read` to have the code volume at /code, read-only
 #   GOOSE_SANDBOX_TOOLS      tool servers to have, by the names of their routes
+#   GOOSE_SANDBOX_SSH_HOSTS  machines to reach over SSH through the router, as
+#                            name=address pairs; in the sandbox, `fleet-ssh` runs a
+#                            command on one of them
 #   GOOSE_SANDBOX_HOST       run on this named machine and not in a sandbox: only for a
 #                            job listed for it, and only once someone has approved it
 #                            Each of these six may also be set for one working copy:
@@ -140,6 +143,12 @@ tools=${GOOSE_SANDBOX_TOOLS:-$(git -C "$src" config --get goose.sandbox.tools 2>
 if [ -n "$tools" ]; then
   listed=$(printf '%s' "$tools" | tr ', ' '\n\n' | sed '/^$/d; s/.*/"&"/' | paste -sd, -)
   create+=",\"tools\":[$listed]"
+fi
+ssh_hosts=${GOOSE_SANDBOX_SSH_HOSTS:-$(git -C "$src" config --get goose.sandbox.ssh-hosts 2>/dev/null || true)}
+[[ $ssh_hosts =~ ^[A-Za-z0-9.,=\ -]*$ ]] || { echo "goose-sandbox: goose.sandbox.ssh-hosts is not a list of name=address pairs" >&2; exit 1; }
+if [ -n "$ssh_hosts" ]; then
+  listed=$(printf '%s' "$ssh_hosts" | tr ', ' '\n\n' | sed '/^$/d; s/.*/"&"/' | paste -sd, -)
+  create+=",\"ssh_hosts\":[$listed]"
 fi
 [ "$network" != open ] || create+=',"open":true'
 code=$(wanted "${GOOSE_SANDBOX_CODE:-}" code)

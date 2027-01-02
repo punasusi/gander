@@ -76,6 +76,8 @@ struct Settings {
     /// Tool servers a sandbox may be given, each a route of the router, with the jobs
     /// that may have it: `route=job|job` pairs, `*` for every job.
     tools: Vec<(String, Vec<String>)>,
+    /// Jobs whose sandboxes may be given machines to reach over SSH, through the router.
+    ssh_jobs: Vec<String>,
     /// The model each tier stands for, as `tier=model` pairs. A tier that is not listed
     /// cannot be asked for; with none listed the agent picks its own model.
     models: Vec<(String, String)>,
@@ -118,6 +120,9 @@ struct Wanted {
     /// Tool servers to have, by the name of their route.
     #[serde(default)]
     tools: Vec<String>,
+    /// Machines to reach over SSH through the router: up to five `name=address` pairs.
+    #[serde(default)]
+    ssh_hosts: Vec<String>,
     /// Run on this machine and not in a sandbox.
     #[serde(default)]
     host: String,
@@ -138,6 +143,7 @@ struct Granted {
     open: bool,
     code: bool,
     tools: Vec<String>,
+    ssh_hosts: Vec<String>,
     /// Not a sandbox at all: the named machine.
     host: Option<String>,
 }
@@ -189,6 +195,33 @@ impl Settings {
                 return Err(format!("this job may not have the tools of '{tool}'"));
             }
         }
+        if !wanted.ssh_hosts.is_empty() {
+            if !may(&self.ssh_jobs) || host.is_some() {
+                return Err("this job may not reach machines over SSH".into());
+            }
+            fn named(pair: &str) -> Option<&str> {
+                let (name, address) = pair.split_once('=')?;
+                let plain = !name.is_empty()
+                    && name.len() <= 63
+                    && !name.starts_with('-')
+                    && name
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.');
+                (plain && address.parse::<std::net::Ipv4Addr>().is_ok()).then_some(name)
+            }
+            let names: Option<Vec<&str>> =
+                wanted.ssh_hosts.iter().map(|pair| named(pair)).collect();
+            let distinct = names.as_ref().is_some_and(|names| {
+                names.iter().collect::<std::collections::HashSet<_>>().len() == names.len()
+            });
+            if wanted.ssh_hosts.len() > 5 || !distinct {
+                return Err(
+                    "machines to reach over SSH are one to five name=address pairs, each \
+                     name once and each address a plain IPv4 one"
+                        .into(),
+                );
+            }
+        }
         let model_of = |tier: &str| {
             self.models
                 .iter()
@@ -213,6 +246,7 @@ impl Settings {
             open: wanted.open,
             code: wanted.code,
             tools: wanted.tools.clone(),
+            ssh_hosts: wanted.ssh_hosts.clone(),
             host,
         })
     }
@@ -255,6 +289,7 @@ impl Settings {
             approvals_listen: address("GOOSE_SPAWNER_APPROVALS_LISTEN")?,
             hosts: listed("GOOSE_SPAWNER_HOSTS"),
             host_jobs: listed("GOOSE_SPAWNER_HOST_JOBS"),
+            ssh_jobs: listed("GOOSE_SPAWNER_SSH_JOBS"),
             approval_wait_seconds: number("GOOSE_SPAWNER_APPROVAL_WAIT", "600")?,
             tools: listed("GOOSE_SPAWNER_TOOLS")
                 .iter()
@@ -484,6 +519,15 @@ fn pod(settings: &Settings, id: &str, router: IpAddr, granted: &Granted) -> serd
     }
     for tool in &granted.tools {
         labels[format!("goose/tools-{tool}")] = "granted".into();
+    }
+    if !granted.ssh_hosts.is_empty() {
+        // The router reads which machines from the pod, never from what the sandbox says.
+        labels["goose/ssh"] = "granted".into();
+        let hosts = granted.ssh_hosts.join(",");
+        pod["metadata"]["annotations"]["goose/ssh-hosts"] = hosts.as_str().into();
+        if let Some(env) = pod["spec"]["containers"][0]["env"].as_array_mut() {
+            env.push(json!({"name": "GOOSE_SANDBOX_SSH_HOSTS", "value": hosts}));
+        }
     }
     if !settings.node.is_empty() {
         pod["spec"]["nodeSelector"] = json!({"kubernetes.io/hostname": settings.node});
@@ -931,6 +975,7 @@ mod tests {
                     open: false,
                     code: false,
                     tools: vec![],
+                    ssh_hosts: vec![],
                     host: String::new(),
                     request: String::new(),
                 },
@@ -1207,5 +1252,51 @@ mod tests {
         let pod = pod(&settings, ID, "10.0.0.7".parse().unwrap(), &granted);
         assert_eq!(env_of(&pod, "GOOSE_SANDBOX_TOOL_ROUTES").unwrap(), "notes");
         assert_eq!(pod["metadata"]["labels"]["goose/tools-notes"], "granted");
+    }
+
+    #[test]
+    fn a_sandbox_is_given_machines_to_reach_only_where_its_job_may() {
+        let mut settings = gateway_settings();
+        settings.ssh_jobs = vec!["look".into()];
+        let wanted = |job: &str, hosts: &[&str]| Wanted {
+            job: job.into(),
+            ssh_hosts: hosts.iter().map(|host| host.to_string()).collect(),
+            ..Wanted::default()
+        };
+        assert!(settings.grant(&wanted("other", &["web=10.0.0.5"])).is_err());
+        for bad in [
+            &["web=example.com"][..],
+            &["web"],
+            &["=10.0.0.5"],
+            &["-oX=10.0.0.5"],
+            &["web=10.0.0.5,db=10.0.0.6"],
+            &["web=10.0.0.5", "web=10.0.0.6"],
+            &[
+                "a=10.0.0.1",
+                "b=10.0.0.2",
+                "c=10.0.0.3",
+                "d=10.0.0.4",
+                "e=10.0.0.5",
+                "f=10.0.0.6",
+            ],
+        ] {
+            assert!(settings.grant(&wanted("look", bad)).is_err(), "{bad:?}");
+        }
+        let granted = settings
+            .grant(&wanted("look", &["web-1=10.0.0.5", "db=100.64.0.9"]))
+            .unwrap();
+        let pod = pod(&settings, ID, "10.0.0.7".parse().unwrap(), &granted);
+        assert_eq!(pod["metadata"]["labels"]["goose/ssh"], "granted");
+        assert_eq!(
+            pod["metadata"]["annotations"]["goose/ssh-hosts"],
+            "web-1=10.0.0.5,db=100.64.0.9"
+        );
+        assert_eq!(
+            env_of(&pod, "GOOSE_SANDBOX_SSH_HOSTS").unwrap(),
+            "web-1=10.0.0.5,db=100.64.0.9"
+        );
+        let plain = settings.grant(&wanted("look", &[])).unwrap();
+        let without = super::pod(&settings, ID, "10.0.0.7".parse().unwrap(), &plain);
+        assert!(without["metadata"]["labels"]["goose/ssh"].is_null());
     }
 }
