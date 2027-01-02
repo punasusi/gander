@@ -57,6 +57,8 @@ struct Config {
     /// A folder whose `*.toml` files each hold more routes, so that a service can be
     /// added as a file of its own.
     routes_dir: Option<String>,
+    /// Lets sandboxes run commands on other machines over SSH. Needs `[cluster]`.
+    ssh: Option<ssh::Ssh>,
     #[serde(default, rename = "route")]
     routes: Vec<Route>,
 }
@@ -1306,6 +1308,11 @@ async fn handle(
             .body(Body::from(router.authority.pem.clone()))
             .expect("static response");
     }
+    if audience == Audience::Sandbox && request.uri().path().starts_with("/ssh/") {
+        if let (Some(ssh), Some(pods)) = (&router.config.ssh, &router.pods) {
+            return ssh.answer(pods, peer, request).await;
+        }
+    }
     router.answer(audience, peer, None, request).await
 }
 
@@ -1452,6 +1459,12 @@ fn router(mut config: Config) -> Result<Arc<Router>, Box<dyn std::error::Error>>
         }
     }
     config.check()?;
+    if let Some(ssh) = &config.ssh {
+        if config.cluster.is_none() {
+            return Err("[ssh] needs [cluster], to know who is asking".into());
+        }
+        ssh.prepare()?;
+    }
     let mut clients = HashMap::new();
     for route in &config.routes {
         if route.client_cert.is_none() && route.upstream_ca_file.is_none() {
@@ -1589,6 +1602,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod pods;
 mod proxy;
 mod sign;
+mod ssh;
 use proxy::Authority;
 
 #[cfg(test)]

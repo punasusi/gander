@@ -44,6 +44,18 @@ named as the host, holding a random token (`openssl rand -hex 32`). The runner o
 machine holds the same token in a file and proves it without sending it. Without the
 Secret the spawner starts and no runner can connect.
 
+## `goose-router/fleet-ssh` (optional)
+
+Only where sandboxes may run commands on other machines (`[ssh]` in the router's
+configuration, `GOOSE_SANDBOX_SSH_JOBS`). Nothing but the router can read it.
+
+| Key | What it is | Where it comes from |
+| --- | --- | --- |
+| `id_fleet` | The private key the machines know, without a passphrase. Shown to the machines only. | Whoever manages the machines. |
+| `id_jump` | A private key for the jump host, where one is used. Shown to the jump host only. | Made for this: `ssh-keygen -t ed25519 -N ''`. On the jump host its public half should be allowed to forward to port 22 and nothing else (`restrict,port-forwarding,permitopen="*:22"`). |
+| `jump_known_hosts` | The jump host's own host key, as a `known_hosts` line. | Read from the jump host over a connection you already trust. |
+| `known_hosts` | Host keys of machines the router has seen. | The router writes it. Delete a line to let a machine whose key changed be trusted anew. |
+
 ## What holds no secret
 
 - Sandbox pods: nothing. They reach the router by address and present no credential.

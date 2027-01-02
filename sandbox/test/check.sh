@@ -14,7 +14,7 @@ done
 
 shellcheck --severity=warning \
   sandbox/goose-sandbox-acp sandbox/goose-sandbox-acp-k8s sandbox/goose-sandbox-acp-spawner \
-  sandbox/goose-sandbox-entry sandbox/goose-sandbox-pack sandbox/goose-workspace sandbox/goose-push \
+  sandbox/goose-sandbox-entry sandbox/goose-sandbox-pack sandbox/goose-workspace sandbox/goose-push sandbox/fleet-ssh \
   sandbox/*.sh sandbox/k8s/*.sh sandbox/test/*.sh
 python3 -m py_compile sandbox/test/fake_parent.py
 # A Python without extraction filters takes the runner's other path: both must pass.

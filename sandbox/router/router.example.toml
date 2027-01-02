@@ -243,3 +243,28 @@ inject = [
 # host = "*"
 # tunnel = true
 # callers = [{ namespace = "goose-sandbox", labels = { "goose/network" = "open" } }]
+#
+# Commands on other machines over SSH, for sandboxes that hold no key. A sandbox posts a
+# command to /ssh/<name> (the image's `fleet-ssh <name> -- <command>` does); the name is
+# one of the machines its pod was given when it was made, so it cannot choose another.
+# The router makes the connection with a key only it can read. Where a machine is
+# reached from is decided here by its address: directly, through the jump host, or, for
+# an address in neither list, not at all. The jump host only carries the connection and
+# is shown a key of its own. A machine's host key is trusted when first seen and must
+# stay the same; the jump host's is given beforehand. Every command is logged with the
+# job, the machine, the login and how it ended, and never its output. Needs [cluster].
+# [ssh]
+# callers = [{ namespace = "goose-sandbox", labels = { "goose/ssh" = "granted" } }]
+# key_file = "/ssh/id_fleet"
+# logins = ["ubuntu", "admin"]
+# direct = ["100.64.0.0/10"]
+# pins_file = "/run/goose-router/ssh_pins"
+# # So a restarted router still knows the machines it has seen:
+# pins_from = "/ssh/known_hosts"
+# keep_pins_in = { namespace = "goose-router", secret = "fleet-ssh", key = "known_hosts" }
+# [ssh.jump]
+# host = "jump.example"
+# login = "carrier"
+# key_file = "/ssh/id_jump"
+# known_hosts_file = "/ssh/jump_known_hosts"
+# ranges = ["10.0.0.0/16"]

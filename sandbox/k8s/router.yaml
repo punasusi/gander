@@ -47,7 +47,7 @@ metadata: {name: goose-router-keeps-secrets, namespace: goose-router}
 rules:
   - apiGroups: [""]
     resources: [secrets]
-    resourceNames: [goose-router-secrets]
+    resourceNames: [goose-router-secrets, fleet-ssh]
     verbs: [patch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -76,6 +76,8 @@ spec:
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
+        # Lets the router read the SSH keys without their being open to every user.
+        fsGroup: 65532
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: router
@@ -102,6 +104,8 @@ spec:
             - {name: config, mountPath: /etc/goose-sandbox, readOnly: true}
             - {name: routes, mountPath: /etc/goose-sandbox/routes.d, readOnly: true}
             - {name: secrets, mountPath: /secrets, readOnly: true}
+            - {name: ssh, mountPath: /ssh, readOnly: true}
+            - {name: state, mountPath: /run/goose-router}
       volumes:
         - name: config
           configMap: {name: goose-router-config}
@@ -109,6 +113,11 @@ spec:
           configMap: {name: goose-router-routes, optional: true}
         - name: secrets
           secret: {secretName: goose-router-secrets}
+        # Keys for `[ssh]`, where that is used.
+        - name: ssh
+          secret: {secretName: fleet-ssh, optional: true, defaultMode: 0440}
+        - name: state
+          emptyDir: {medium: Memory, sizeLimit: 8Mi}
 ---
 apiVersion: v1
 kind: Service

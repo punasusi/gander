@@ -45,6 +45,9 @@
 #                               the jobs in GOOSE_SANDBOX_HOST_JOBS, and only once the
 #                               client namespace has approved it (spawner port 8092).
 #   GOOSE_SANDBOX_HOST_JOBS     names of the jobs that may run on a host (default: none)
+#   GOOSE_SANDBOX_SSH_JOBS      names of the jobs whose sandboxes may be given machines to
+#                               reach over SSH, through the router's `[ssh]` (default:
+#                               none). Its keys are the Secret `fleet-ssh`, see SECRETS.md
 #   GOOSE_SANDBOX_ONLY          `router` or `spawner`: update that one alone, from the
 #                               registry, and leave the parent running. For a change
 #                               to the router's configuration or image, or to the
@@ -187,6 +190,7 @@ manifest() {
     -e "s#(name: GOOSE_SPAWNER_TOOLS, value: )\"\"#\\1\"${GOOSE_SANDBOX_TOOLS:-}\"#" \
     -e "s#(name: GOOSE_SPAWNER_HOSTS, value: )\"\"#\\1\"$host_files\"#" \
     -e "s#(name: GOOSE_SPAWNER_HOST_JOBS, value: )\"\"#\\1\"${GOOSE_SANDBOX_HOST_JOBS:-}\"#" \
+    -e "s#(name: GOOSE_SPAWNER_SSH_JOBS, value: )\"\"#\\1\"${GOOSE_SANDBOX_SSH_JOBS:-}\"#" \
     "${images[@]}" "${placement[@]}" "${workspace[@]}" "$1"
 }
 
